@@ -1936,6 +1936,8 @@ namespace dbc::interpreter::detail
                 const bool Directory = It->is_directory(TypeError);
                 if (TypeError)
                 {
+                    if (TypeError == std::errc::permission_denied)
+                        continue;
                     if (Error)
                         *Error = "Could not inspect a mounted drive: " + TypeError.message();
                     return false;
@@ -1943,7 +1945,8 @@ namespace dbc::interpreter::detail
                 if (Directory)
                     Result.push_back(It->path());
             }
-            if (ScanError && ScanError != std::errc::no_such_file_or_directory)
+            if (ScanError && ScanError != std::errc::no_such_file_or_directory &&
+                ScanError != std::errc::permission_denied)
             {
                 if (Error)
                     *Error = "Could not enumerate mounted drives: " + ScanError.message();

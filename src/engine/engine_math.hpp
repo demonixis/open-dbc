@@ -237,13 +237,14 @@ namespace dbc
     {
         std::error_code FileError;
         const bool Found = std::filesystem::exists(Path, FileError);
-        if (FileError && FileError != std::errc::no_such_file_or_directory && FileError != std::errc::not_a_directory)
+        if (FileError && FileError != std::errc::no_such_file_or_directory && FileError != std::errc::not_a_directory &&
+            FileError != std::errc::permission_denied)
         {
             if (Error)
                 *Error = "Cannot inspect path '" + dbc::PathToUtf8(Path) + "': " + FileError.message();
             return false;
         }
-        Exists = Found;
+        Exists = !FileError && Found;
         return true;
     }
 
@@ -283,6 +284,11 @@ namespace dbc
             const bool Directory = fs::is_directory(Current, FileError);
             if (FileError)
             {
+                if (FileError == std::errc::permission_denied)
+                {
+                    Output.clear();
+                    return true;
+                }
                 if (Error)
                     *Error = "Cannot inspect directory '" + dbc::PathToUtf8(Current) + "': " + FileError.message();
                 return false;
@@ -304,6 +310,11 @@ namespace dbc
             }
             if (FileError)
             {
+                if (FileError == std::errc::permission_denied)
+                {
+                    Output.clear();
+                    return true;
+                }
                 if (Error)
                     *Error = "Cannot enumerate directory '" + dbc::PathToUtf8(Current) + "': " + FileError.message();
                 return false;

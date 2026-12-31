@@ -1649,21 +1649,62 @@ namespace dbc
         namespace fs = std::filesystem;
         const fs::path Raw = dbc::PathFromUtf8(Normalized);
 
-        std::vector<fs::path> SearchRoots = {dbc::PathFromUtf8("."), dbc::PathFromUtf8(".."),
-                                             dbc::PathFromUtf8("../.."), dbc::PathFromUtf8("../../.."),
-                                             dbc::PathFromUtf8("../../../..")};
+        if (Raw.is_absolute())
+        {
+            bool DirectExists = false;
+            if (!PathExists(Raw, DirectExists, Error))
+                return false;
+            if (DirectExists)
+            {
+                Output = dbc::PathToUtf8(Raw);
+                return true;
+            }
+            fs::path DirectCi;
+            if (!ResolveCaseInsensitivePath(DirectCi, fs::path{}, Raw, Error))
+                return false;
+            if (!DirectCi.empty())
+            {
+                Output = dbc::PathToUtf8(DirectCi);
+                return true;
+            }
+        }
 
+        std::vector<fs::path> SearchRoots;
+#if defined(OPENDBC_SANDBOXED)
+        // Sandboxed macOS bundles keep engine resources under SDL_GetBasePath() (Contents/Resources/)
+        // and must not climb parent directories outside the container.
         if (const char* BasePathC = SDL_GetBasePath())
         {
             const fs::path ExeBase = dbc::PathFromUtf8(BasePathC);
             SearchRoots.push_back(ExeBase);
-            SearchRoots.push_back(ExeBase / "..");
-            SearchRoots.push_back(ExeBase / "../..");
-            SearchRoots.push_back(ExeBase / "../../..");
 #ifdef __APPLE__
             SearchRoots.push_back(ExeBase / "../Resources");
 #endif
         }
+        SearchRoots.push_back(dbc::PathFromUtf8("."));
+#else
+        if (const char* BasePathC = SDL_GetBasePath())
+        {
+            const fs::path ExeBase = dbc::PathFromUtf8(BasePathC);
+            SearchRoots.push_back(dbc::PathFromUtf8("."));
+            SearchRoots.push_back(ExeBase);
+#ifdef __APPLE__
+            SearchRoots.push_back(ExeBase / "../Resources");
+#endif
+            SearchRoots.push_back(dbc::PathFromUtf8(".."));
+            SearchRoots.push_back(dbc::PathFromUtf8("../.."));
+            SearchRoots.push_back(dbc::PathFromUtf8("../../.."));
+            SearchRoots.push_back(dbc::PathFromUtf8("../../../.."));
+            SearchRoots.push_back(ExeBase / "..");
+            SearchRoots.push_back(ExeBase / "../..");
+            SearchRoots.push_back(ExeBase / "../../..");
+        }
+        else
+        {
+            SearchRoots = {dbc::PathFromUtf8("."), dbc::PathFromUtf8(".."), dbc::PathFromUtf8("../.."),
+                           dbc::PathFromUtf8("../../.."), dbc::PathFromUtf8("../../../..")};
+        }
+#endif
 
         for (const fs::path& Base : SearchRoots)
         {

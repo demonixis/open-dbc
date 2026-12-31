@@ -48,6 +48,13 @@ namespace dbc::interpreter
             return NormalizeBasicPath(Value);
         }
 
+#if defined(OPENDBC_SANDBOXED)
+        bool LaunchFileWithSdl(const HostFileLaunchRequest&, std::string& Error)
+        {
+            Error = "EXECUTE FILE is not available in sandboxed builds";
+            return false;
+        }
+#else
         std::optional<std::vector<std::string>> SplitCommandLine(std::string_view Value, std::string& Error)
         {
             std::vector<std::string> Result;
@@ -204,6 +211,7 @@ namespace dbc::interpreter
             SDL_DestroyProcess(Process);
             return true;
         }
+#endif
 
         void PresentExitPromptWithSdl(std::string_view Title, std::string_view Description)
         {

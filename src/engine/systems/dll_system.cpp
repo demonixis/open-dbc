@@ -1,4 +1,6 @@
 #include "dll_system.hpp"
+
+#if !defined(OPENDBC_SANDBOXED)
 #include "engine_kernel.hpp"
 #include "memblock_system.hpp"
 #include "path_utf8.hpp"
@@ -9,6 +11,7 @@
 #include <algorithm>
 #include <cctype>
 #include <vector>
+#endif
 
 namespace dbc
 {
@@ -21,6 +24,7 @@ namespace dbc
             return false;
         }
 
+#if !defined(OPENDBC_SANDBOXED)
 #if defined(_WIN32)
         constexpr const char* KLibraryExtension = ".dll";
 #elif defined(__APPLE__)
@@ -60,14 +64,19 @@ namespace dbc
         {
             static_cast<CallContext*>(Context)->Failure = Message ? Message : "";
         }
+#endif
     } // namespace
 
     DllSystem::DllSystem(EngineKernel& Kernel) : Kernel_(Kernel) {}
 
     DllSystem::~DllSystem()
     {
+#if defined(OPENDBC_SANDBOXED)
+        (void)Kernel_;
+#else
         for (const auto& [Number, Library] : Libraries_)
             SDL_UnloadObject(Library);
+#endif
     }
 
     bool DllSystem::ValidateNumber(int Number, std::string* Error)
@@ -79,6 +88,11 @@ namespace dbc
 
     bool DllSystem::LoadDll(const std::filesystem::path& Path, int Number, std::string* Error)
     {
+#if defined(OPENDBC_SANDBOXED)
+        (void)Path;
+        (void)Number;
+        return Fail(Error, "LOAD DLL is not available in sandboxed builds");
+#else
         if (!ValidateNumber(Number, Error))
             return false;
         if (Libraries_.contains(Number))
@@ -109,6 +123,7 @@ namespace dbc
         }
         Libraries_[Number] = Library;
         return true;
+#endif
     }
 
     bool DllSystem::DeleteDll(int Number, std::string* Error)
@@ -118,7 +133,9 @@ namespace dbc
         const auto Found = Libraries_.find(Number);
         if (Found == Libraries_.end())
             return Fail(Error, "DELETE DLL requires existing DLL " + std::to_string(Number));
+#if !defined(OPENDBC_SANDBOXED)
         SDL_UnloadObject(Found->second);
+#endif
         Libraries_.erase(Found);
         return true;
     }
@@ -135,14 +152,27 @@ namespace dbc
     {
         if (!ValidateNumber(Number, Error))
             return false;
+#if defined(OPENDBC_SANDBOXED)
+        (void)Function;
+        Output = 0;
+        return true;
+#else
         const auto Found = Libraries_.find(Number);
         Output = Found != Libraries_.end() && SDL_LoadFunction(Found->second, Function.c_str()) != nullptr ? 1 : 0;
         return true;
+#endif
     }
 
     bool DllSystem::CallDll(Value& Result, int Number, const std::string& Function, std::span<const Value> Arguments,
                             std::string* Error)
     {
+#if defined(OPENDBC_SANDBOXED)
+        (void)Result;
+        (void)Number;
+        (void)Function;
+        (void)Arguments;
+        return Fail(Error, "CALL DLL is not available in sandboxed builds");
+#else
         if (!ValidateNumber(Number, Error))
             return false;
         const auto Found = Libraries_.find(Number);
@@ -193,6 +223,7 @@ namespace dbc
                 break;
         }
         return Fail(Error, "CALL DLL '" + Function + "' returned an invalid value");
+#endif
     }
 
 } // namespace dbc

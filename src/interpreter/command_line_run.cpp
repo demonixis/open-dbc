@@ -530,7 +530,7 @@ namespace dbc::interpreter
 
         std::filesystem::path LogDirectory =
             Command.LogDirectory.empty() ? Loaded.Request->RootLogicalPath.parent_path() : Command.LogDirectory;
-#if defined(DBC_MOBILE)
+#if defined(DBC_MOBILE) || defined(OPENDBC_SANDBOXED)
         if (char* PreferencePath = SDL_GetPrefPath("OpenDBC", "OpenDBC"))
         {
             LogDirectory = dbc::PathFromUtf8(PreferencePath);

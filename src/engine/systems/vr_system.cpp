@@ -26,6 +26,7 @@ namespace dbc
             return false;
         }
 
+#if defined(OPENDBC_OPENXR)
         std::string LowercaseCopy(std::string_view Value)
         {
             std::string Out;
@@ -94,7 +95,6 @@ namespace dbc
             return Value;
         }
 
-#if defined(OPENDBC_OPENXR)
         constexpr const char* KXrMetalExtension = "XR_KHR_metal_enable";
         constexpr const char* KXrVulkan2Extension = "XR_KHR_vulkan_enable2";
         constexpr const char* KXrFoveationVulkanExtension = "XR_FB_foveation_vulkan";
