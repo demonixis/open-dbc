@@ -2,6 +2,7 @@
 
 #include "../engine_math.hpp"
 #include "../engine_types.hpp"
+#include "graphics_device_system.hpp"
 #include "render_view.hpp"
 #include "shadow_mesh.hpp"
 #include "terrain_mesh.hpp"
@@ -26,6 +27,45 @@ struct aiNode;
 namespace dbc
 {
     class EngineKernel;
+    class VrSpaceWarpHistory;
+
+    // Stereo pair of eye views plus the conservative union culling view for single-pass multiview rendering.
+    struct StereoRenderView
+    {
+        RenderView ReferenceView;
+        std::array<glm::mat4, 2> EyeWorldToView{glm::mat4(1.0f), glm::mat4(1.0f)};
+        std::array<glm::mat4, 2> EyeProjection{glm::mat4(1.0f), glm::mat4(1.0f)};
+        std::array<glm::mat4, 2> EyeAdditiveProjection{glm::mat4(1.0f), glm::mat4(1.0f)};
+        std::array<glm::uvec2, 2> EyeExtents{};
+        std::array<glm::uvec2, 2> EyeOrigins{};
+    };
+
+    // Borrowed 2-layer 2D_ARRAY render target for single-pass stereo multiview rendering.
+    struct GpuStereoRenderTarget
+    {
+        SDL_GPUTexture* Color = nullptr;
+        SDL_GPUTexture* ResolveColor = nullptr;
+        SDL_GPUTexture* Depth = nullptr;
+        SDL_GPUTexture* StorableDepth = nullptr;
+        SDL_GPUTextureFormat ColorFormat = SDL_GPU_TEXTUREFORMAT_INVALID;
+        SDL_GPUTextureFormat DepthFormat = SDL_GPU_TEXTUREFORMAT_INVALID;
+        SDL_GPUSampleCount SampleCount = SDL_GPU_SAMPLECOUNT_1;
+        Uint32 Width = 0;
+        Uint32 Height = 0;
+        SDL_GPUTexture* FoveationMap = nullptr;
+        SDL_GPURasterizationRateMap* RasterizationRateMap = nullptr;
+    };
+
+    // Borrowed 2-layer 2D_ARRAY motion + Standard-Z depth target for XR_FB_space_warp.
+    struct GpuSpaceWarpTarget
+    {
+        SDL_GPUTexture* Motion = nullptr;
+        SDL_GPUTexture* Depth = nullptr;
+        SDL_GPUTextureFormat MotionFormat = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+        SDL_GPUTextureFormat DepthFormat = SDL_GPU_TEXTUREFORMAT_INVALID;
+        Uint32 Width = 0;
+        Uint32 Height = 0;
+    };
 
     // An opaque object mesh drawn from GPU buffers instead of CPU triangles: its instance record, in world space
     // so that every view can draw it, and the state that decides which draws can share one instanced call.
@@ -33,7 +73,9 @@ namespace dbc
     {
         std::shared_ptr<const MeshGeometry> Geometry;
         GpuMeshInstance Instance{};
+        uint64_t SpaceWarpKey = 0;
         bool Cull = true;
+        bool OpaqueAlpha = false;
         SDL_GPUTexture* Texture = nullptr;
         // Blinn-Phong's normal map and cube.
         std::array<SDL_GPUTexture*, 7> AuxiliaryTextures{};
@@ -50,6 +92,8 @@ namespace dbc
         OrderedTriangles Overlay;
         // Grouped by geometry, texture and surface, so each group is one instanced draw.
         std::vector<GpuMeshDraw> MeshDraws;
+        // Contiguous packed instances matching MeshDraws order for single-memcpy upload.
+        std::vector<GpuMeshInstance> MeshInstances;
         // Objects the world pass went through, those of them shown, and those of these outside the view.
         int Objects = 0;
         int VisibleObjects = 0;
@@ -62,6 +106,8 @@ namespace dbc
         std::vector<GpuBatch> Batches;
         // Shared with the renderer's cache, so a reused scene is never copied.
         std::shared_ptr<const SceneTriangles> Scene;
+        // Buffer holding this view's dynamic vertices, mesh instances, and terrain indices.
+        SDL_GPUBuffer* DynamicBuffer = nullptr;
         // The scene's GPU mesh instance records, uploaded after Vertices at MeshInstanceOffset bytes, and the
         // indices their draws cover.
         Uint32 MeshInstances = 0;
@@ -69,11 +115,13 @@ namespace dbc
         uint64_t MeshIndices = 0;
         SDL_FColor ClearColor{};
         Uint32 VertexOffset = 0;
-        // Indices into static terrain vertex buffers, uploaded once per view at TerrainIndexOffset.
+        // Indices into static terrain vertex buffers, uploaded once per view at TerrainIndexByteOffset.
         std::vector<uint32_t> TerrainIndices;
         Uint32 TerrainIndexOffset = 0;
+        Uint32 TerrainIndexByteOffset = 0;
         bool HasReflection = false;
         bool HasShadow = false;
+        bool HasCustomEffects = false;
         // Set by the caller when several cameras share the screen: the 2D layer is drawn with one of them only,
         // and each later camera draws over the earlier ones.
         bool Hud = true;
@@ -91,6 +139,11 @@ namespace dbc
         int Vertices = 0;
         int Batches = 0;
         int Views = 0;
+        int PipelineBinds = 0;
+        int SamplerBinds = 0;
+        int UniformPushes = 0;
+        int CopyPasses = 0;
+        int RenderPasses = 0;
         // Objects the world pass went through, those of them shown, and those of these outside the view.
         int Objects = 0;
         int VisibleObjects = 0;
@@ -136,11 +189,44 @@ namespace dbc
         bool RenderPreparedView(const RenderView& View, const GpuRenderTarget& Target, SDL_GPUCommandBuffer* Commands,
                                 RenderFrameState& Frame);
         bool BuildPreparedView(const RenderView& View, PreparedViewGeometry& Geometry, RenderFrameState& Frame);
-        bool UploadPreparedViews(std::span<PreparedViewGeometry> Geometry, SDL_GPUCommandBuffer* Commands);
+        bool UploadPreparedViews(std::span<PreparedViewGeometry> Geometry, SDL_GPUCommandBuffer* Commands,
+                                 bool ManagedFrame = false);
         bool RecordPreparedView(const RenderView& View, const GpuRenderTarget& Target,
                                 const PreparedViewGeometry& Geometry, SDL_GPUCommandBuffer* Commands,
                                 RenderFrameState& Frame);
+        bool BuildPreparedStereoView(const StereoRenderView& Stereo, PreparedViewGeometry& Geometry,
+                                     RenderFrameState& Frame);
+        bool RecordPreparedStereoView(const StereoRenderView& Stereo, const GpuStereoRenderTarget& Target,
+                                      const PreparedViewGeometry& Geometry, SDL_GPUCommandBuffer* Commands,
+                                      RenderFrameState& Frame);
+        bool RecordSpaceWarpPass(const StereoRenderView& Stereo, const GpuSpaceWarpTarget& Target,
+                                 const PreparedViewGeometry& Geometry, VrSpaceWarpHistory& History,
+                                 SDL_GPUCommandBuffer* Commands);
+        void ReleaseSpaceWarpResources();
         void FinalizeFrame(RenderFrameState& Frame);
+        void RecordGpuTiming(double GpuMs, std::span<const GpuPassTiming> Passes);
+        [[nodiscard]] double MeanGpuMilliseconds() const;
+        [[nodiscard]] int GpuTimingSamples() const
+        {
+            return GpuTimingSamples_;
+        }
+        [[nodiscard]] std::vector<GpuPassTiming> MeanPassTimings() const;
+        [[nodiscard]] std::vector<PreparedViewGeometry>& DesktopGeometryPool()
+        {
+            return DesktopGeometry_;
+        }
+        [[nodiscard]] std::vector<RenderView>& DesktopViewsPool()
+        {
+            return DesktopViews_;
+        }
+        [[nodiscard]] std::vector<GpuRenderTarget>& DesktopTargetsPool()
+        {
+            return DesktopTargets_;
+        }
+        [[nodiscard]] std::size_t CurrentFrameNumber() const
+        {
+            return StatFrames_;
+        }
 
         [[nodiscard]] const RenderView* ActiveView() const
         {
@@ -379,18 +465,22 @@ namespace dbc
         // The usable buffers of a geometry, created on first use; null when it cannot be drawn from them.
         GpuMeshBuffers* GpuMeshEntry(const std::shared_ptr<const MeshGeometry>& Geometry);
         void AppendGpuMeshes(const SceneTriangles& Scene, PreparedViewGeometry& Geometry);
-        bool UploadGpuMeshes(SDL_GPUCommandBuffer* Commands);
+        [[nodiscard]] std::size_t PendingGpuMeshBytes() const;
+        void StagePendingGpuMeshes(std::byte* Mapped, std::size_t& Offset) const;
+        void EncodePendingGpuMeshes(SDL_GPUCopyPass* Copy, SDL_GPUTransferBuffer* Transfer, std::size_t& Offset);
         // Frees the buffers of geometries that changed or that no view drew for a few seconds.
         void ReleaseUnusedGpuMeshes();
         void ReleaseGpuMeshes();
-        // The upload buffer GPU meshes and shadow volumes share, large enough for Bytes; null after reporting a
-        // failure.
-        SDL_GPUTransferBuffer* MeshTransferBuffer(std::size_t Bytes);
+        // Shared cycling upload buffer for static terrains, GPU meshes and shadow volumes.
+        SDL_GPUTransferBuffer* StaticUploadTransferBuffer(std::size_t Bytes);
 
         // Extrudes again the casters that changed since the last frame, and drops those gone. Must run before the
         // scene build clears the objects' dirty flags.
         void UpdateShadowCasters();
-        bool UploadShadowVolumes(SDL_GPUCommandBuffer* Commands);
+        [[nodiscard]] std::size_t PendingShadowVolumeBytes() const;
+        [[nodiscard]] bool PrepareShadowVolumeBuffers();
+        void StagePendingShadowVolumes(std::byte* Mapped, std::size_t& Offset) const;
+        void EncodePendingShadowVolumes(SDL_GPUCopyPass* Copy, SDL_GPUTransferBuffer* Transfer, std::size_t& Offset);
         void ReleaseShadowVolumes();
         void ReleaseStaleShadowTopologies();
 
@@ -403,7 +493,10 @@ namespace dbc
         void PrepareStaticTerrains(PreparedViewGeometry& Geometry);
         // The terrains drawn before the objects, or those drawn after them, as their CPU triangles would be.
         void AppendStaticTerrains(const RenderView& View, PreparedViewGeometry& Geometry, bool AfterObjects);
-        bool UploadStaticTerrains(std::span<PreparedViewGeometry> Geometry, SDL_GPUCommandBuffer* Commands);
+        [[nodiscard]] std::size_t PendingStaticTerrainBytes() const;
+        [[nodiscard]] bool PrepareStaticTerrainBuffers();
+        void StagePendingStaticTerrains(std::byte* Mapped, std::size_t& Offset) const;
+        void EncodePendingStaticTerrains(SDL_GPUCopyPass* Copy, SDL_GPUTransferBuffer* Transfer, std::size_t& Offset);
         void ReleaseStaticTerrains();
         void ReleaseCameraTargets();
 
@@ -432,6 +525,20 @@ namespace dbc
         RendererFrameStats LastFrame_{};
         RendererFrameStats StepTotals_{};
         std::size_t StatFrames_ = 0;
+        double GpuMillisecondsTotal_ = 0.0;
+        int GpuTimingSamples_ = 0;
+        struct PassTimingAccumulator
+        {
+            std::string Name;
+            double TotalMs = 0.0;
+            int Samples = 0;
+        };
+        std::vector<PassTimingAccumulator> PassTimingTotals_;
+        std::vector<PreparedViewGeometry> DesktopGeometry_;
+        std::vector<RenderView> DesktopViews_;
+        std::vector<GpuRenderTarget> DesktopTargets_;
+        TriangleOrderScratch OrderScratch_;
+        std::vector<int> TerrainSteps_;
         bool NormalizeNormals_ = true;
         bool GpuMeshesEnabled_ = true;
         std::array<int, 3> GammaLevels_{255, 255, 255};
@@ -454,18 +561,14 @@ namespace dbc
         int ScreenEffect_ = 0;
         SDL_GPUBuffer* ScreenQuadVertices_ = nullptr;
         SDL_GPUGraphicsPipeline* ScreenCopyPipeline_ = nullptr;
-        SDL_GPUBuffer* TerrainIndexBuffer_ = nullptr;
-        Uint32 TerrainIndexCapacity_ = 0;
         SDL_GPUBuffer* TerrainInstanceBuffer_ = nullptr;
         bool TerrainInstanceUploaded_ = false;
-        SDL_GPUTransferBuffer* TerrainTransfer_ = nullptr;
-        Uint32 TerrainTransferCapacity_ = 0;
         std::size_t LastStaticTerrainTriangles_ = 0;
         std::unordered_map<uint64_t, GpuMeshBuffers> GpuMeshes_;
         // ImageStore::ReleasedGpuTextures when the cached scene was last checked.
         uint64_t CachedReleasedTextures_ = 0;
-        SDL_GPUTransferBuffer* GpuMeshTransfer_ = nullptr;
-        Uint32 GpuMeshTransferCapacity_ = 0;
+        SDL_GPUTransferBuffer* StaticUploadTransfer_ = nullptr;
+        Uint32 StaticUploadTransferCapacity_ = 0;
 
         struct ShadowTopologyEntry
         {
@@ -499,6 +602,21 @@ namespace dbc
         Uint32 ShadowIndexCapacity_ = 0;
         std::vector<Vec3> ShadowWorldVertices_;
         std::vector<uint8_t> ShadowLitFaces_;
+
+        // Lazily created Application SpaceWarp GPU pipelines and dynamic staging buffers (renderer_vr.cpp).
+        struct SpaceWarpGpuState
+        {
+            SDL_GPUTextureFormat MotionFormat = SDL_GPU_TEXTUREFORMAT_INVALID;
+            SDL_GPUTextureFormat DepthFormat = SDL_GPU_TEXTUREFORMAT_INVALID;
+            SDL_GPUGraphicsPipeline* MeshCulled = nullptr;
+            SDL_GPUGraphicsPipeline* MeshDoubleSided = nullptr;
+            SDL_GPUGraphicsPipeline* Terrain = nullptr;
+            SDL_GPUGraphicsPipeline* Cpu = nullptr;
+            SDL_GPUGraphicsPipeline* Sky = nullptr;
+            SDL_GPUBuffer* VertexBuffer = nullptr;
+            SDL_GPUTransferBuffer* TransferBuffer = nullptr;
+            Uint32 BufferCapacity = 0;
+        } SpaceWarp_{};
     };
 
 } // namespace dbc

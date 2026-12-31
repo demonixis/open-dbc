@@ -18,6 +18,8 @@ namespace dbc::studio
         // A tool asked to stop gracefully gets this long to exit before it is terminated.
         constexpr std::uint64_t GracefulStopMilliseconds = 5000;
         constexpr std::uint64_t OrphanedPipeMilliseconds = 2000;
+        // SDL_WaitProcess reports -255 when the child's exit status cannot be collected (e.g. ECHILD).
+        constexpr int UnknownProcessExitCode = -255;
 
         class LineSplitter
         {
@@ -206,10 +208,21 @@ namespace dbc::studio
             Lines.Finish();
 
             if (Result.Cancelled)
+            {
                 Result.Error = TrFmt("Cancelled while running '{0}'", {Tool});
+            }
+            else if (Result.ExitCode == UnknownProcessExitCode)
+            {
+                const char* Reason = SDL_GetError();
+                Result.Error = TrFmt("Cannot wait for '{0}': {1}",
+                                     {Tool, (Reason && *Reason != '\0') ? std::string(Reason)
+                                                                        : std::string("exit status unavailable")});
+            }
             else if (Result.ExitCode != 0)
+            {
                 Result.Error =
                     TrFmt("Command failed ({0}): {1}{2}", {std::to_string(Result.ExitCode), Tool, Lines.Tail()});
+            }
             return Result;
         }
     } // namespace toolchain

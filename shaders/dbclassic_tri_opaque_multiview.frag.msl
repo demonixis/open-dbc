@@ -1,0 +1,871 @@
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+#pragma clang diagnostic ignored "-Wmissing-braces"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+template<typename T, size_t Num>
+struct spvUnsafeArray
+{
+    T elements[Num ? Num : 1];
+    
+    thread T& operator [] (size_t pos) thread
+    {
+        return elements[pos];
+    }
+    constexpr const thread T& operator [] (size_t pos) const thread
+    {
+        return elements[pos];
+    }
+    
+    device T& operator [] (size_t pos) device
+    {
+        return elements[pos];
+    }
+    constexpr const device T& operator [] (size_t pos) const device
+    {
+        return elements[pos];
+    }
+    
+    constexpr const constant T& operator [] (size_t pos) const constant
+    {
+        return elements[pos];
+    }
+    
+    threadgroup T& operator [] (size_t pos) threadgroup
+    {
+        return elements[pos];
+    }
+    constexpr const threadgroup T& operator [] (size_t pos) const threadgroup
+    {
+        return elements[pos];
+    }
+};
+
+struct type_TextureStageUniforms
+{
+    int4 stages[8];
+};
+
+struct type_StereoVertexUniforms
+{
+    float4x4 ViewProj[2];
+};
+
+struct type_StereoModelUniforms
+{
+    float4x4 ModelView[2];
+};
+
+struct EyeFragmentUniforms
+{
+    float4 dir_light_direction;
+    float4 dir_light_color;
+    float4 ambient_color;
+    float4 fog_color_dist;
+    float4 flags;
+    int4 light_counts;
+    float4 point_lights[24];
+    float4 spot_lights[18];
+};
+
+struct type_StereoFragmentUniforms
+{
+    EyeFragmentUniforms Eyes[2];
+};
+
+struct type_StereoMaterialUniforms
+{
+    float4 view_to_world[6];
+    float4 material_params;
+    float4 layer_heights;
+    float4 layer_slope;
+};
+
+struct PSMainOpaque_out
+{
+    float4 out_var_SV_Target0 [[color(0)]];
+};
+
+struct PSMainOpaque_in
+{
+    float3 in_var_TEXCOORD0 [[user(locn0)]];
+    float3 in_var_TEXCOORD1 [[user(locn1)]];
+    float2 in_var_TEXCOORD2 [[user(locn2)]];
+    float4 in_var_TEXCOORD3 [[user(locn3)]];
+    float4 in_var_TEXCOORD4 [[user(locn4)]];
+    float4 in_var_TEXCOORD5 [[user(locn5)]];
+    float4 in_var_TEXCOORD6 [[user(locn6)]];
+    float2 in_var_TEXCOORD7 [[user(locn7)]];
+    float2 in_var_TEXCOORD8 [[user(locn8)]];
+    float2 in_var_TEXCOORD9 [[user(locn9)]];
+    float2 in_var_TEXCOORD10 [[user(locn10)]];
+    float2 in_var_TEXCOORD11 [[user(locn11)]];
+    float2 in_var_TEXCOORD12 [[user(locn12)]];
+    float2 in_var_TEXCOORD13 [[user(locn13)]];
+    float3 in_var_TEXCOORD14 [[user(locn14)]];
+};
+
+fragment PSMainOpaque_out PSMainOpaque(PSMainOpaque_in in [[stage_in]], constant type_StereoFragmentUniforms& StereoFragmentUniforms [[buffer(0)]], constant type_TextureStageUniforms& TextureStageUniforms [[buffer(1)]], constant type_StereoMaterialUniforms& StereoMaterialUniforms [[buffer(2)]], texture2d<float> tex0 [[texture(0)]], texture2d<float> tex1 [[texture(1)]], texture2d<float> tex2 [[texture(2)]], texture2d<float> tex3 [[texture(3)]], texture2d<float> tex4 [[texture(4)]], texture2d<float> tex5 [[texture(5)]], texture2d<float> tex6 [[texture(6)]], texture2d<float> tex7 [[texture(7)]], texturecube<float> cube_tex [[texture(8)]], sampler sampler0 [[sampler(0)]], sampler sampler1 [[sampler(1)]], sampler sampler2 [[sampler(2)]], sampler sampler3 [[sampler(3)]], sampler sampler4 [[sampler(4)]], sampler sampler5 [[sampler(5)]], sampler sampler6 [[sampler(6)]], sampler sampler7 [[sampler(7)]], sampler cube_sampler [[sampler(8)]], uint af_view_id [[render_target_array_index]])
+{
+    PSMainOpaque_out out = {};
+    const uint gl_ViewIndex = af_view_id;
+    uint _192 = gl_ViewIndex * 3u;
+    uint _195 = _192 + 1u;
+    float4 _1351;
+    do
+    {
+        if (in.in_var_TEXCOORD4.w > 0.5)
+        {
+            float4 _229 = float4(in.in_var_TEXCOORD2.x);
+            _1351 = mix(mix(in.in_var_TEXCOORD3, in.in_var_TEXCOORD4, _229), mix(in.in_var_TEXCOORD6, in.in_var_TEXCOORD5, _229), float4(in.in_var_TEXCOORD2.y));
+            break;
+        }
+        spvUnsafeArray<float2, 7> _236 = spvUnsafeArray<float2, 7>({ in.in_var_TEXCOORD7, in.in_var_TEXCOORD8, in.in_var_TEXCOORD9, in.in_var_TEXCOORD10, in.in_var_TEXCOORD11, in.in_var_TEXCOORD12, in.in_var_TEXCOORD13 });
+        spvUnsafeArray<float2, 7> _175 = _236;
+        bool _239 = TextureStageUniforms.stages[0].z == 2;
+        float4 _706;
+        if (_239)
+        {
+            _706 = (tex0.sample(sampler0, in.in_var_TEXCOORD2) * tex1.sample(sampler1, _175[0])) * in.in_var_TEXCOORD3;
+        }
+        else
+        {
+            float4 _693;
+            if (TextureStageUniforms.stages[0].z == 3)
+            {
+                float4 _669 = tex0.sample(sampler0, in.in_var_TEXCOORD2);
+                float4 _675 = tex1.sample(sampler1, _175[0]);
+                float _677 = _669.w;
+                float _680 = _675.w;
+                _693 = float4(fast::clamp((((_669.xyz * _677) * 2.0) + float3(_680)) - float3(0.5), float3(0.0), float3(1.0)), (_677 * _680) * in.in_var_TEXCOORD3.w);
+            }
+            else
+            {
+                float4 _665;
+                if (TextureStageUniforms.stages[0].z == 5)
+                {
+                    float2 _613 = in.in_var_TEXCOORD2 * StereoMaterialUniforms.layer_slope.z;
+                    float _619 = (dot(StereoMaterialUniforms.view_to_world[_195].xyz, in.in_var_TEXCOORD0) + StereoMaterialUniforms.view_to_world[_195].w) - StereoMaterialUniforms.layer_heights.x;
+                    float _620 = length(in.in_var_TEXCOORD1);
+                    float _627;
+                    if (_620 > 0.00999999977648258209228515625)
+                    {
+                        _627 = dot(StereoMaterialUniforms.view_to_world[_195].xyz, in.in_var_TEXCOORD1) / _620;
+                    }
+                    else
+                    {
+                        _627 = 1.0;
+                    }
+                    float _629 = precise::max(StereoMaterialUniforms.layer_heights.w, 9.9999997473787516355514526367188e-05);
+                    _665 = mix(mix(mix(tex0.sample(sampler0, _613), tex1.sample(sampler1, _613), float4(smoothstep(StereoMaterialUniforms.layer_heights.y - _629, StereoMaterialUniforms.layer_heights.y + _629, _619))), tex3.sample(sampler3, _613), float4(smoothstep(StereoMaterialUniforms.layer_heights.z - _629, StereoMaterialUniforms.layer_heights.z + _629, _619))), tex2.sample(sampler2, _613), float4(smoothstep(StereoMaterialUniforms.layer_slope.x, StereoMaterialUniforms.layer_slope.y, 1.0 - _627))) * in.in_var_TEXCOORD3;
+                }
+                else
+                {
+                    bool _259;
+                    if (TextureStageUniforms.stages[0].x == 4)
+                    {
+                        _259 = TextureStageUniforms.stages[0].y == 0;
+                    }
+                    else
+                    {
+                        _259 = false;
+                    }
+                    bool _265;
+                    if (_259)
+                    {
+                        _265 = TextureStageUniforms.stages[1].x == 0;
+                    }
+                    else
+                    {
+                        _265 = false;
+                    }
+                    bool _271;
+                    if (_265)
+                    {
+                        _271 = TextureStageUniforms.stages[2].x == 0;
+                    }
+                    else
+                    {
+                        _271 = false;
+                    }
+                    bool _277;
+                    if (_271)
+                    {
+                        _277 = TextureStageUniforms.stages[3].x == 0;
+                    }
+                    else
+                    {
+                        _277 = false;
+                    }
+                    bool _283;
+                    if (_277)
+                    {
+                        _283 = TextureStageUniforms.stages[4].x == 0;
+                    }
+                    else
+                    {
+                        _283 = false;
+                    }
+                    bool _289;
+                    if (_283)
+                    {
+                        _289 = TextureStageUniforms.stages[5].x == 0;
+                    }
+                    else
+                    {
+                        _289 = false;
+                    }
+                    bool _295;
+                    if (_289)
+                    {
+                        _295 = TextureStageUniforms.stages[6].x == 0;
+                    }
+                    else
+                    {
+                        _295 = false;
+                    }
+                    bool _301;
+                    if (_295)
+                    {
+                        _301 = TextureStageUniforms.stages[7].x == 0;
+                    }
+                    else
+                    {
+                        _301 = false;
+                    }
+                    float4 _611;
+                    if (_301)
+                    {
+                        _611 = fast::clamp(tex0.sample(sampler0, in.in_var_TEXCOORD2) * in.in_var_TEXCOORD3, float4(0.0), float4(1.0));
+                    }
+                    else
+                    {
+                        float4 _308 = tex0.sample(sampler0, in.in_var_TEXCOORD2);
+                        float4 _310;
+                        _310 = in.in_var_TEXCOORD3;
+                        float4 _311;
+                        for (int _313 = 0; _313 < 8; _310 = _311, _313++)
+                        {
+                            if (TextureStageUniforms.stages[_313].x == 0)
+                            {
+                                _311 = _310;
+                                continue;
+                            }
+                            if (TextureStageUniforms.stages[_313].x == 1)
+                            {
+                                break;
+                            }
+                            bool _326 = _313 == 0;
+                            float2 _333;
+                            if (_326)
+                            {
+                                _333 = in.in_var_TEXCOORD2;
+                            }
+                            else
+                            {
+                                _333 = _175[_313 - 1];
+                            }
+                            bool _334 = _313 == 1;
+                            bool _339;
+                            if (_334)
+                            {
+                                _339 = StereoMaterialUniforms.material_params.z != 0.0;
+                            }
+                            else
+                            {
+                                _339 = false;
+                            }
+                            float2 _344;
+                            if (_339)
+                            {
+                                _344 = _333 * StereoMaterialUniforms.material_params.zw;
+                            }
+                            else
+                            {
+                                _344 = _333;
+                            }
+                            float4 _412;
+                            if (TextureStageUniforms.stages[_313].y != 0)
+                            {
+                                _412 = cube_tex.sample(cube_sampler, fast::normalize(in.in_var_TEXCOORD14));
+                            }
+                            else
+                            {
+                                float4 _406;
+                                if (_326)
+                                {
+                                    _406 = _308;
+                                }
+                                else
+                                {
+                                    float4 _405;
+                                    do
+                                    {
+                                        if (_326)
+                                        {
+                                            _405 = tex0.sample(sampler0, _344);
+                                            break;
+                                        }
+                                        if (_334)
+                                        {
+                                            _405 = tex1.sample(sampler1, _344);
+                                            break;
+                                        }
+                                        if (_313 == 2)
+                                        {
+                                            _405 = tex2.sample(sampler2, _344);
+                                            break;
+                                        }
+                                        if (_313 == 3)
+                                        {
+                                            _405 = tex3.sample(sampler3, _344);
+                                            break;
+                                        }
+                                        if (_313 == 4)
+                                        {
+                                            _405 = tex4.sample(sampler4, _344);
+                                            break;
+                                        }
+                                        if (_313 == 5)
+                                        {
+                                            _405 = tex5.sample(sampler5, _344);
+                                            break;
+                                        }
+                                        if (_313 == 6)
+                                        {
+                                            _405 = tex6.sample(sampler6, _344);
+                                            break;
+                                        }
+                                        _405 = tex7.sample(sampler7, _344);
+                                        break;
+                                    } while(false);
+                                    _406 = _405;
+                                }
+                                _412 = _406;
+                            }
+                            float4 _604;
+                            if (TextureStageUniforms.stages[_313].x == 27)
+                            {
+                                _604 = float4(precise::min(_308.xyz + in.in_var_TEXCOORD3.xyz, float3(1.0)) * _412.xyz, _310.w * _412.w);
+                            }
+                            else
+                            {
+                                float4 _589;
+                                do
+                                {
+                                    if (TextureStageUniforms.stages[_313].x == 2)
+                                    {
+                                        _589 = _412;
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 3)
+                                    {
+                                        _589 = _310;
+                                        break;
+                                    }
+                                    bool _430;
+                                    if (!(TextureStageUniforms.stages[_313].x == 4))
+                                    {
+                                        _430 = TextureStageUniforms.stages[_313].x == 17;
+                                    }
+                                    else
+                                    {
+                                        _430 = true;
+                                    }
+                                    if (_430)
+                                    {
+                                        _589 = _412 * _310;
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 5)
+                                    {
+                                        _589 = (_412 * _310) * 2.0;
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 6)
+                                    {
+                                        _589 = (_412 * _310) * 4.0;
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 7)
+                                    {
+                                        _589 = _412 + _310;
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 8)
+                                    {
+                                        _589 = (_412 + _310) - float4(0.5);
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 9)
+                                    {
+                                        _589 = ((_412 + _310) - float4(0.5)) * 2.0;
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 10)
+                                    {
+                                        _589 = _412 - _310;
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 11)
+                                    {
+                                        _589 = (_412 + _310) - (_412 * _310);
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 12)
+                                    {
+                                        _589 = mix(_310, _412, float4(in.in_var_TEXCOORD3.w));
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 13)
+                                    {
+                                        _589 = mix(_310, _412, float4(_412.w));
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 14)
+                                    {
+                                        _589 = _412;
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 15)
+                                    {
+                                        _589 = _412 + (_310 * (1.0 - _412.w));
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 16)
+                                    {
+                                        _589 = mix(_310, _412, float4(_310.w));
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 18)
+                                    {
+                                        _589 = float4(_412.xyz + (_310.xyz * _412.w), _412.w * _310.w);
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 19)
+                                    {
+                                        _589 = float4((_412.xyz * _310.xyz) + float3(_412.w), _412.w * _310.w);
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 20)
+                                    {
+                                        _589 = float4(_412.xyz + (_310.xyz * (1.0 - _412.w)), _412.w * _310.w);
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 21)
+                                    {
+                                        _589 = float4(((float3(1.0) - _412.xyz) * _310.xyz) + float3(_412.w), _412.w * _310.w);
+                                        break;
+                                    }
+                                    bool _563;
+                                    if (!(TextureStageUniforms.stages[_313].x == 22))
+                                    {
+                                        _563 = TextureStageUniforms.stages[_313].x == 23;
+                                    }
+                                    else
+                                    {
+                                        _563 = true;
+                                    }
+                                    if (_563)
+                                    {
+                                        _589 = _310;
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 24)
+                                    {
+                                        float _575 = dot((_412.xyz * 2.0) - float3(1.0), (_310.xyz * 2.0) - float3(1.0));
+                                        _589 = float4(_575, _575, _575, _412.w * _310.w);
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 25)
+                                    {
+                                        _589 = _412 + (_310 * in.in_var_TEXCOORD3);
+                                        break;
+                                    }
+                                    if (TextureStageUniforms.stages[_313].x == 26)
+                                    {
+                                        _589 = mix(_310, _412, in.in_var_TEXCOORD3);
+                                        break;
+                                    }
+                                    _589 = _310;
+                                    break;
+                                } while(false);
+                                _604 = fast::clamp(_589, float4(0.0), float4(1.0));
+                            }
+                            _311 = _604;
+                        }
+                        _611 = _310;
+                    }
+                    _665 = _611;
+                }
+                _693 = _665;
+            }
+            _706 = _693;
+        }
+        float4 _713;
+        if (in.in_var_TEXCOORD4.w < (-0.5))
+        {
+            float4 _712 = _706;
+            _712.w = fast::clamp((-1.0) - in.in_var_TEXCOORD4.w, 0.0, 1.0);
+            _713 = _712;
+        }
+        else
+        {
+            _713 = _706;
+        }
+        bool _718;
+        if (!_239)
+        {
+            _718 = TextureStageUniforms.stages[0].z == 3;
+        }
+        else
+        {
+            _718 = true;
+        }
+        if (_718)
+        {
+            float3 _743;
+            if (StereoFragmentUniforms.Eyes[gl_ViewIndex].flags.y > 0.5)
+            {
+                float _726 = length(in.in_var_TEXCOORD0);
+                float _729 = StereoFragmentUniforms.Eyes[gl_ViewIndex].fog_color_dist.w - StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.w;
+                float _739;
+                if (abs(_729) > 9.9999999747524270787835121154785e-07)
+                {
+                    _739 = fast::clamp((_726 - StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.w) / _729, 0.0, 1.0);
+                }
+                else
+                {
+                    _739 = step(StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.w, _726);
+                }
+                _743 = mix(_713.xyz, StereoFragmentUniforms.Eyes[gl_ViewIndex].fog_color_dist.xyz, float3(_739));
+            }
+            else
+            {
+                _743 = _713.xyz;
+            }
+            _1351 = float4(powr(precise::max(_743, float3(0.0)), float3(0.4545454680919647216796875)), _713.w);
+            break;
+        }
+        float _751 = length(in.in_var_TEXCOORD1);
+        if (_751 <= 0.00999999977648258209228515625)
+        {
+            float3 _777;
+            if (StereoFragmentUniforms.Eyes[gl_ViewIndex].flags.y > 0.5)
+            {
+                float _760 = length(in.in_var_TEXCOORD0);
+                float _763 = StereoFragmentUniforms.Eyes[gl_ViewIndex].fog_color_dist.w - StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.w;
+                float _773;
+                if (abs(_763) > 9.9999999747524270787835121154785e-07)
+                {
+                    _773 = fast::clamp((_760 - StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.w) / _763, 0.0, 1.0);
+                }
+                else
+                {
+                    _773 = step(StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.w, _760);
+                }
+                _777 = mix(_713.xyz, StereoFragmentUniforms.Eyes[gl_ViewIndex].fog_color_dist.xyz, float3(_773));
+            }
+            else
+            {
+                _777 = _713.xyz;
+            }
+            _1351 = float4(powr(precise::max(_777, float3(0.0)), float3(0.4545454680919647216796875)), _713.w);
+            break;
+        }
+        float _785 = fast::clamp(_751, 0.0, 10.0);
+        float3 _787 = in.in_var_TEXCOORD1 / float3(_751);
+        float3 _789 = fast::normalize(-in.in_var_TEXCOORD0);
+        if (TextureStageUniforms.stages[0].z == 4)
+        {
+            float3 _877;
+            if (StereoMaterialUniforms.material_params.x != 0.0)
+            {
+                float4 _800 = tex1.sample(sampler1, in.in_var_TEXCOORD7);
+                float3 _801 = _800.xyz;
+                float3 _802 = _801 * 12.9200000762939453125;
+                float3 _806 = (powr(precise::max(_801, float3(0.0)), float3(0.4166666567325592041015625)) * 1.05499994754791259765625) - float3(0.054999999701976776123046875);
+                float _814;
+                if (_800.x <= 0.003130800090730190277099609375)
+                {
+                    _814 = _802.x;
+                }
+                else
+                {
+                    _814 = _806.x;
+                }
+                float _822;
+                if (_800.y <= 0.003130800090730190277099609375)
+                {
+                    _822 = _802.y;
+                }
+                else
+                {
+                    _822 = _806.y;
+                }
+                float _830;
+                if (_800.z <= 0.003130800090730190277099609375)
+                {
+                    _830 = _802.z;
+                }
+                else
+                {
+                    _830 = _806.z;
+                }
+                float3 _834 = fast::normalize((float3(_814, _822, _830) * 2.0) - float3(1.0));
+                float3 _876;
+                do
+                {
+                    float3 _837 = dfdx(in.in_var_TEXCOORD0);
+                    float3 _838 = dfdy(in.in_var_TEXCOORD0);
+                    float2 _839 = dfdx(in.in_var_TEXCOORD7);
+                    float2 _840 = dfdy(in.in_var_TEXCOORD7);
+                    float3 _841 = cross(_838, _787);
+                    float3 _842 = cross(_787, _837);
+                    float3 _847 = (_841 * _839.x) + (_842 * _840.x);
+                    float3 _852 = (_841 * _839.y) + (_842 * _840.y);
+                    float _855 = precise::max(dot(_847, _847), dot(_852, _852));
+                    if (_855 <= 9.9999996826552253889678874634872e-21)
+                    {
+                        _876 = _787;
+                        break;
+                    }
+                    float _864 = ((dot(_787, cross(_837, _838)) < 0.0) ? (-1.0) : 1.0) / sqrt(_855);
+                    _876 = fast::normalize((((_847 * _834.x) * _864) + ((_852 * _834.y) * _864)) + (_787 * _834.z));
+                    break;
+                } while(false);
+                _877 = _876;
+            }
+            else
+            {
+                _877 = _787;
+            }
+            float _880 = precise::max(in.in_var_TEXCOORD5.w, 1.0);
+            float3 _883 = powr(precise::max(in.in_var_TEXCOORD5.xyz, float3(0.0)), float3(2.2000000476837158203125));
+            float3 _887 = select(_883, float3(0.039999999105930328369140625), bool3(dot(_883, _883) <= 0.0));
+            float3 _894 = (StereoFragmentUniforms.Eyes[gl_ViewIndex].ambient_color.xyz * StereoFragmentUniforms.Eyes[gl_ViewIndex].ambient_color.w) * powr(precise::max(in.in_var_TEXCOORD4.xyz, float3(0.0)), float3(2.2000000476837158203125));
+            float3 _918;
+            float3 _919;
+            if (StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_color.w > 0.0)
+            {
+                float3 _900 = -StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.xyz;
+                float _903 = precise::max(dot(_877, _900), 0.0);
+                _918 = (StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_color.xyz * ((((_880 + 8.0) * 0.125) * powr(precise::max(dot(_877, fast::normalize(_900 + _789)), 0.0), _880)) * _903)) * _785;
+                _919 = _894 + ((StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_color.xyz * _903) * _785);
+            }
+            else
+            {
+                _918 = float3(0.0);
+                _919 = _894;
+            }
+            float3 _922;
+            float3 _925;
+            _922 = _918;
+            _925 = _919;
+            float3 _923;
+            float3 _926;
+            for (int _927 = 0; _927 < StereoFragmentUniforms.Eyes[gl_ViewIndex].light_counts.x; _922 = _923, _925 = _926, _927++)
+            {
+                int _932 = _927 * 2;
+                float3 _939 = StereoFragmentUniforms.Eyes[gl_ViewIndex].point_lights[_932].xyz - in.in_var_TEXCOORD0;
+                float _940 = length(_939);
+                if (_940 < StereoFragmentUniforms.Eyes[gl_ViewIndex].point_lights[_932].w)
+                {
+                    float3 _947 = _939 / float3(precise::max(_940, 9.9999997473787516355514526367188e-05));
+                    float _950 = fast::clamp(1.0 - (_940 / StereoFragmentUniforms.Eyes[gl_ViewIndex].point_lights[_932].w), 0.0, 1.0);
+                    float _951 = _950 * _950;
+                    float _954 = precise::max(dot(_877, _947), 0.0);
+                    _923 = _922 + (((StereoFragmentUniforms.Eyes[gl_ViewIndex].point_lights[_932 + 1].xyz * ((((_880 + 8.0) * 0.125) * powr(precise::max(dot(_877, fast::normalize(_947 + _789)), 0.0), _880)) * _954)) * _951) * _785);
+                    _926 = _925 + (((StereoFragmentUniforms.Eyes[gl_ViewIndex].point_lights[_932 + 1].xyz * _954) * _951) * _785);
+                }
+                else
+                {
+                    _923 = _922;
+                    _926 = _925;
+                }
+            }
+            float3 _974;
+            float3 _977;
+            _974 = _922;
+            _977 = _925;
+            float3 _975;
+            float3 _978;
+            for (int _979 = 0; _979 < StereoFragmentUniforms.Eyes[gl_ViewIndex].light_counts.y; _974 = _975, _977 = _978, _979++)
+            {
+                int _984 = _979 * 3;
+                int _987 = _984 + 1;
+                int _990 = _984 + 2;
+                float3 _994 = StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_984].xyz - in.in_var_TEXCOORD0;
+                float _995 = length(_994);
+                if (_995 < StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_984].w)
+                {
+                    float3 _1002 = _994 / float3(precise::max(_995, 9.9999997473787516355514526367188e-05));
+                    float _1012 = fast::clamp((dot(-_1002, StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_987].xyz) - StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_990].w) / precise::max(StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_987].w - StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_990].w, 9.9999997473787516355514526367188e-05), 0.0, 1.0);
+                    float _1015 = fast::clamp(1.0 - (_995 / StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_984].w), 0.0, 1.0);
+                    float _1016 = _1015 * _1015;
+                    float _1019 = precise::max(dot(_877, _1002), 0.0);
+                    _975 = _974 + ((((StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_990].xyz * ((((_880 + 8.0) * 0.125) * powr(precise::max(dot(_877, fast::normalize(_1002 + _789)), 0.0), _880)) * _1019)) * _1016) * _1012) * _785);
+                    _978 = _977 + ((((StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_990].xyz * _1019) * _1016) * _1012) * _785);
+                }
+                else
+                {
+                    _975 = _974;
+                    _978 = _977;
+                }
+            }
+            float3 _1044 = _713.xyz * fast::clamp(_977, float3(0.0), float3(precise::max(2.0, 2.0 * _785)));
+            float3 _1087;
+            if (StereoMaterialUniforms.material_params.y > 0.0)
+            {
+                float _1051 = fast::clamp(log2(_880) * 0.0909090936183929443359375, 0.0, 1.0);
+                float3 _1070 = reflect(-_789, _877);
+                _1087 = mix(_1044, cube_tex.sample(cube_sampler, float3(dot(StereoMaterialUniforms.view_to_world[_192].xyz, _1070), dot(StereoMaterialUniforms.view_to_world[_195].xyz, _1070), dot(StereoMaterialUniforms.view_to_world[_192 + 2u].xyz, _1070)), level((StereoMaterialUniforms.material_params.y - 1.0) * (1.0 - _1051))).xyz, _887 + (precise::max(float3(_1051 * fast::clamp(50.0 * precise::max(_887.x, precise::max(_887.y, _887.z)), 0.0, 1.0)) - _887, float3(0.0)) * powr(1.0 - fast::clamp(dot(_877, _789), 0.0, 1.0), 5.0)));
+            }
+            else
+            {
+                _1087 = _1044;
+            }
+            float3 _1093 = (_1087 + (_974 * _887)) + powr(precise::max(in.in_var_TEXCOORD6.xyz, float3(0.0)), float3(2.2000000476837158203125));
+            float3 _1115;
+            if (StereoFragmentUniforms.Eyes[gl_ViewIndex].flags.y > 0.5)
+            {
+                float _1098 = length(in.in_var_TEXCOORD0);
+                float _1101 = StereoFragmentUniforms.Eyes[gl_ViewIndex].fog_color_dist.w - StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.w;
+                float _1111;
+                if (abs(_1101) > 9.9999999747524270787835121154785e-07)
+                {
+                    _1111 = fast::clamp((_1098 - StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.w) / _1101, 0.0, 1.0);
+                }
+                else
+                {
+                    _1111 = step(StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.w, _1098);
+                }
+                _1115 = mix(_1093, StereoFragmentUniforms.Eyes[gl_ViewIndex].fog_color_dist.xyz, float3(_1111));
+            }
+            else
+            {
+                _1115 = _1093;
+            }
+            _1351 = float4(powr(precise::max(_1115, float3(0.0)), float3(0.4545454680919647216796875)), _713.w);
+            break;
+        }
+        float3 _1161;
+        if (TextureStageUniforms.stages[0].z == 1)
+        {
+            float3 _1128 = in.in_var_TEXCOORD14 - (_787 * dot(in.in_var_TEXCOORD14, _787));
+            float3 _1139;
+            if (length(_1128) < 9.9999997473787516355514526367188e-05)
+            {
+                _1139 = cross(select(float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), bool3(abs(_787.y) < 0.9900000095367431640625)), _787);
+            }
+            else
+            {
+                _1139 = _1128;
+            }
+            float3 _1140 = fast::normalize(_1139);
+            float3 _1151 = (powr(precise::max(tex1.sample(sampler1, in.in_var_TEXCOORD2).xyz, float3(0.0)), float3(0.4545454680919647216796875)) * 2.0) - float3(1.0);
+            _1161 = fast::normalize(((_1140 * _1151.x) + (fast::normalize(cross(_787, _1140)) * _1151.y)) + (_787 * _1151.z));
+        }
+        else
+        {
+            _1161 = _787;
+        }
+        float _1164 = precise::max(in.in_var_TEXCOORD5.w, 1.0);
+        float3 _1171 = (StereoFragmentUniforms.Eyes[gl_ViewIndex].ambient_color.xyz * StereoFragmentUniforms.Eyes[gl_ViewIndex].ambient_color.w) * powr(precise::max(in.in_var_TEXCOORD4.xyz, float3(0.0)), float3(2.2000000476837158203125));
+        float3 _1192;
+        float3 _1193;
+        if (StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_color.w > 0.0)
+        {
+            float3 _1177 = -StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.xyz;
+            _1192 = ((StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_color.xyz * powr(precise::max(dot(_1161, fast::normalize(_1177 + _789)), 0.0), _1164)) * 0.1500000059604644775390625) * _785;
+            _1193 = _1171 + ((StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_color.xyz * precise::max(dot(_1161, _1177), 0.0)) * _785);
+        }
+        else
+        {
+            _1192 = float3(0.0);
+            _1193 = _1171;
+        }
+        float3 _1196;
+        float3 _1199;
+        _1196 = _1192;
+        _1199 = _1193;
+        float3 _1197;
+        float3 _1200;
+        for (int _1201 = 0; _1201 < StereoFragmentUniforms.Eyes[gl_ViewIndex].light_counts.x; _1196 = _1197, _1199 = _1200, _1201++)
+        {
+            int _1206 = _1201 * 2;
+            float3 _1213 = StereoFragmentUniforms.Eyes[gl_ViewIndex].point_lights[_1206].xyz - in.in_var_TEXCOORD0;
+            float _1214 = length(_1213);
+            if (_1214 < StereoFragmentUniforms.Eyes[gl_ViewIndex].point_lights[_1206].w)
+            {
+                float3 _1221 = _1213 / float3(precise::max(_1214, 9.9999997473787516355514526367188e-05));
+                float _1224 = fast::clamp(1.0 - (_1214 / StereoFragmentUniforms.Eyes[gl_ViewIndex].point_lights[_1206].w), 0.0, 1.0);
+                float _1225 = _1224 * _1224;
+                _1197 = _1196 + ((((StereoFragmentUniforms.Eyes[gl_ViewIndex].point_lights[_1206 + 1].xyz * powr(precise::max(dot(_1161, fast::normalize(_1221 + _789)), 0.0), _1164)) * 0.1500000059604644775390625) * _1225) * _785);
+                _1200 = _1199 + (((StereoFragmentUniforms.Eyes[gl_ViewIndex].point_lights[_1206 + 1].xyz * precise::max(dot(_1161, _1221), 0.0)) * _1225) * _785);
+            }
+            else
+            {
+                _1197 = _1196;
+                _1200 = _1199;
+            }
+        }
+        float3 _1245;
+        float3 _1248;
+        _1245 = _1196;
+        _1248 = _1199;
+        float3 _1246;
+        float3 _1249;
+        for (int _1250 = 0; _1250 < StereoFragmentUniforms.Eyes[gl_ViewIndex].light_counts.y; _1245 = _1246, _1248 = _1249, _1250++)
+        {
+            int _1255 = _1250 * 3;
+            int _1258 = _1255 + 1;
+            int _1261 = _1255 + 2;
+            float3 _1265 = StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_1255].xyz - in.in_var_TEXCOORD0;
+            float _1266 = length(_1265);
+            if (_1266 < StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_1255].w)
+            {
+                float3 _1273 = _1265 / float3(precise::max(_1266, 9.9999997473787516355514526367188e-05));
+                float _1283 = fast::clamp((dot(-_1273, StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_1258].xyz) - StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_1261].w) / precise::max(StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_1258].w - StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_1261].w, 9.9999997473787516355514526367188e-05), 0.0, 1.0);
+                float _1286 = fast::clamp(1.0 - (_1266 / StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_1255].w), 0.0, 1.0);
+                float _1287 = _1286 * _1286;
+                _1246 = _1245 + (((((StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_1261].xyz * powr(precise::max(dot(_1161, fast::normalize(_1273 + _789)), 0.0), _1164)) * 0.1500000059604644775390625) * _1287) * _1283) * _785);
+                _1249 = _1248 + ((((StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_1261].xyz * precise::max(dot(_1161, _1273), 0.0)) * _1287) * _1283) * _785);
+            }
+            else
+            {
+                _1246 = _1245;
+                _1249 = _1248;
+            }
+        }
+        float3 _1321 = ((_713.xyz * fast::clamp(_1248, float3(0.0), float3(precise::max(2.0, 2.0 * _785)))) + (_1245 * powr(precise::max(in.in_var_TEXCOORD5.xyz, float3(0.0)), float3(2.2000000476837158203125)))) + powr(precise::max(in.in_var_TEXCOORD6.xyz, float3(0.0)), float3(2.2000000476837158203125));
+        float3 _1343;
+        if (StereoFragmentUniforms.Eyes[gl_ViewIndex].flags.y > 0.5)
+        {
+            float _1326 = length(in.in_var_TEXCOORD0);
+            float _1329 = StereoFragmentUniforms.Eyes[gl_ViewIndex].fog_color_dist.w - StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.w;
+            float _1339;
+            if (abs(_1329) > 9.9999999747524270787835121154785e-07)
+            {
+                _1339 = fast::clamp((_1326 - StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.w) / _1329, 0.0, 1.0);
+            }
+            else
+            {
+                _1339 = step(StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.w, _1326);
+            }
+            _1343 = mix(_1321, StereoFragmentUniforms.Eyes[gl_ViewIndex].fog_color_dist.xyz, float3(_1339));
+        }
+        else
+        {
+            _1343 = _1321;
+        }
+        _1351 = float4(powr(precise::max(_1343, float3(0.0)), float3(0.4545454680919647216796875)), _713.w);
+        break;
+    } while(false);
+    out.out_var_SV_Target0 = _1351;
+    return out;
+}
+

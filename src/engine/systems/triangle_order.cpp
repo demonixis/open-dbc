@@ -6,29 +6,12 @@
 #include <cstddef>
 #include <limits>
 #include <span>
-#include <unordered_map>
 
 namespace dbc
 {
     namespace
     {
-        // Phase, render priority, object ordering and depth packed so that comparing two keys compares them in that
-        // order.
-        struct OrderKey
-        {
-            uint64_t Key = 0;
-            uint32_t Index = 0;
-            // The triangle's StateHash, never zero, or zero when its result depends on its place in the order.
-            uint32_t State = 0;
-        };
-
-        struct GroupScratch
-        {
-            std::vector<uint32_t> GroupOf;
-            std::unordered_map<uint32_t, uint32_t> Groups;
-            std::vector<uint32_t> Offsets;
-            std::vector<OrderKey> Grouped;
-        };
+        using OrderKey = TriangleOrderScratch::OrderKey;
 
         constexpr uint32_t Mix(uint32_t Hash, uint64_t Value)
         {
@@ -75,7 +58,7 @@ namespace dbc
 
         // Groups a run of order-independent triangles by state, states in order of first appearance; a counting
         // sort keeps the depth order within each state.
-        void GroupRun(std::span<OrderKey> Run, GroupScratch& Scratch)
+        void GroupRun(std::span<OrderKey> Run, TriangleOrderScratch& Scratch)
         {
             Scratch.GroupOf.resize(Run.size());
             Scratch.Groups.clear();
@@ -148,6 +131,7 @@ namespace dbc
         return Mix(Hash, (TriangleValue.Transparent ? 1u : 0u) | (TriangleValue.AlphaDepthWrite ? 2u : 0u) |
                              (TriangleValue.Additive ? 4u : 0u) | (TriangleValue.Is2d ? 8u : 0u) |
                              (TriangleValue.DepthTest ? 16u : 0u) | (TriangleValue.DepthWrite ? 32u : 0u) |
+                             (TriangleValue.OpaqueAlpha ? 64u : 0u) |
                              static_cast<uint64_t>(static_cast<uint32_t>(TriangleValue.MatrixGhostMode)) << 32);
     }
 
@@ -159,10 +143,10 @@ namespace dbc
                !TriangleValue.Is2d;
     }
 
-    void OrderWorldTriangles(OrderedTriangles& List)
+    void OrderWorldTriangles(OrderedTriangles& List, TriangleOrderScratch& Scratch)
     {
         const std::vector<Triangle>& Triangles = List.Triangles;
-        std::vector<OrderKey> Keys(Triangles.size());
+        Scratch.Keys.resize(Triangles.size());
         for (std::size_t Index = 0; Index < Triangles.size(); ++Index)
         {
             const Triangle& TriangleValue = Triangles[Index];
@@ -170,37 +154,48 @@ namespace dbc
             const bool ObjectOrdered = Phase != 2 && TriangleValue.ObjectOrdered;
             const float Depth =
                 Phase == 2 ? -TriangleValue.Depth : (ObjectOrdered ? TriangleValue.ObjectOrder : TriangleValue.Depth);
-            Keys[Index] = {PackKey(Phase, TriangleValue.RenderPriority, ObjectOrdered, Depth),
-                           static_cast<uint32_t>(Index),
-                           OrderIndependent(TriangleValue) ? std::max(TriangleValue.StateHash, 1u) : 0u};
+            Scratch.Keys[Index] = {PackKey(Phase, TriangleValue.RenderPriority, ObjectOrdered, Depth),
+                                   static_cast<uint32_t>(Index),
+                                   OrderIndependent(TriangleValue) ? std::max(TriangleValue.StateHash, 1u) : 0u};
         }
-        SortKeys(Keys);
+        SortKeys(Scratch.Keys);
 
         // A run shares its phase, priority and object ordering, the upper half of the key.
-        GroupScratch Scratch;
-        for (std::size_t Begin = 0; Begin < Keys.size();)
+        for (std::size_t Begin = 0; Begin < Scratch.Keys.size();)
         {
-            if (Keys[Begin].State == 0)
+            if (Scratch.Keys[Begin].State == 0)
             {
                 ++Begin;
                 continue;
             }
-            const uint64_t Bucket = Keys[Begin].Key >> 32;
+            const uint64_t Bucket = Scratch.Keys[Begin].Key >> 32;
             std::size_t End = Begin + 1;
-            while (End < Keys.size() && Keys[End].State != 0 && Keys[End].Key >> 32 == Bucket)
+            while (End < Scratch.Keys.size() && Scratch.Keys[End].State != 0 && Scratch.Keys[End].Key >> 32 == Bucket)
                 ++End;
-            GroupRun(std::span<OrderKey>(Keys).subspan(Begin, End - Begin), Scratch);
+            GroupRun(std::span<OrderKey>(Scratch.Keys).subspan(Begin, End - Begin), Scratch);
             Begin = End;
         }
-        WriteOrder(Keys, List.Order);
+        WriteOrder(Scratch.Keys, List.Order);
+    }
+
+    void OrderWorldTriangles(OrderedTriangles& List)
+    {
+        TriangleOrderScratch Scratch;
+        OrderWorldTriangles(List, Scratch);
+    }
+
+    void OrderOverlayTriangles(OrderedTriangles& List, TriangleOrderScratch& Scratch)
+    {
+        Scratch.Keys.resize(List.Triangles.size());
+        for (std::size_t Index = 0; Index < List.Triangles.size(); ++Index)
+            Scratch.Keys[Index] = {PackKey(0, 0, false, -List.Triangles[Index].Depth), static_cast<uint32_t>(Index), 0};
+        SortKeys(Scratch.Keys);
+        WriteOrder(Scratch.Keys, List.Order);
     }
 
     void OrderOverlayTriangles(OrderedTriangles& List)
     {
-        std::vector<OrderKey> Keys(List.Triangles.size());
-        for (std::size_t Index = 0; Index < List.Triangles.size(); ++Index)
-            Keys[Index] = {PackKey(0, 0, false, -List.Triangles[Index].Depth), static_cast<uint32_t>(Index), 0};
-        SortKeys(Keys);
-        WriteOrder(Keys, List.Order);
+        TriangleOrderScratch Scratch;
+        OrderOverlayTriangles(List, Scratch);
     }
 } // namespace dbc

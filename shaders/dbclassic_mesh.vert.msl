@@ -3,6 +3,11 @@
 
 using namespace metal;
 
+struct type_TextureStageUniforms
+{
+    int4 stages[8];
+};
+
 struct type_VertexUniforms
 {
     float4x4 ViewProj;
@@ -13,7 +18,7 @@ struct type_ModelUniforms
     float4x4 ModelView;
 };
 
-struct type_FragmentUniforms
+struct EyeFragmentUniforms
 {
     float4 dir_light_direction;
     float4 dir_light_color;
@@ -25,9 +30,9 @@ struct type_FragmentUniforms
     float4 spot_lights[18];
 };
 
-struct type_TextureStageUniforms
+struct type_FragmentUniforms
 {
-    int4 stages[8];
+    EyeFragmentUniforms FragmentEye;
 };
 
 struct type_MaterialUniforms
@@ -80,42 +85,42 @@ struct VSMesh_in
 vertex VSMesh_out VSMesh(VSMesh_in in [[stage_in]], constant type_VertexUniforms& VertexUniforms [[buffer(0)]], constant type_ModelUniforms& ModelUniforms [[buffer(1)]])
 {
     VSMesh_out out = {};
-    float4 _138 = ModelUniforms.ModelView * float4(float4(in.in_var_POSITION, 1.0) * float3x4(in.in_var_TEXCOORD1, in.in_var_TEXCOORD2, in.in_var_TEXCOORD3), 1.0);
-    float3 _155 = (in.in_var_NORMAL * float3x3(in.in_var_TEXCOORD4.xyz, in.in_var_TEXCOORD5.xyz, in.in_var_TEXCOORD6.xyz)) * float3x3(float4(ModelUniforms.ModelView[0][0], ModelUniforms.ModelView[1][0], ModelUniforms.ModelView[2][0], ModelUniforms.ModelView[3][0]).xyz, float4(ModelUniforms.ModelView[0][1], ModelUniforms.ModelView[1][1], ModelUniforms.ModelView[2][1], ModelUniforms.ModelView[3][1]).xyz, float4(ModelUniforms.ModelView[0][2], ModelUniforms.ModelView[1][2], ModelUniforms.ModelView[2][2], ModelUniforms.ModelView[3][2]).xyz);
-    float3 _168;
+    float4 _141 = ModelUniforms.ModelView * float4(float4(in.in_var_POSITION, 1.0) * float3x4(in.in_var_TEXCOORD1, in.in_var_TEXCOORD2, in.in_var_TEXCOORD3), 1.0);
+    float3 _156 = (in.in_var_NORMAL * float3x3(in.in_var_TEXCOORD4.xyz, in.in_var_TEXCOORD5.xyz, in.in_var_TEXCOORD6.xyz)) * float3x3(float4(ModelUniforms.ModelView[0][0], ModelUniforms.ModelView[1][0], ModelUniforms.ModelView[2][0], ModelUniforms.ModelView[3][0]).xyz, float4(ModelUniforms.ModelView[0][1], ModelUniforms.ModelView[1][1], ModelUniforms.ModelView[2][1], ModelUniforms.ModelView[3][1]).xyz, float4(ModelUniforms.ModelView[0][2], ModelUniforms.ModelView[1][2], ModelUniforms.ModelView[2][2], ModelUniforms.ModelView[3][2]).xyz);
+    float3 _169;
     if (in.in_var_TEXCOORD6.w > 0.5)
     {
-        float3 _167;
-        if (dot(_155, _155) > 9.9999999600419720025001879548654e-13)
+        float3 _168;
+        if (dot(_156, _156) > 9.9999999600419720025001879548654e-13)
         {
-            _167 = fast::normalize(_155);
+            _168 = fast::normalize(_156);
         }
         else
         {
-            _167 = float3(0.0, 0.0, 1.0);
+            _168 = float3(0.0, 0.0, 1.0);
         }
-        _168 = _167;
+        _169 = _168;
     }
     else
     {
-        _168 = _155;
+        _169 = _156;
     }
-    float2 _178 = (in.in_var_TEXCOORD0 * in.in_var_TEXCOORD8.xy) + in.in_var_TEXCOORD8.zw;
-    out.gl_Position = VertexUniforms.ViewProj * _138;
-    out.out_var_TEXCOORD0 = _138.xyz;
-    out.out_var_TEXCOORD1 = _168 * (in.in_var_TEXCOORD4.w * in.in_var_TEXCOORD5.w);
-    out.out_var_TEXCOORD2 = _178;
+    float2 _179 = (in.in_var_TEXCOORD0 * in.in_var_TEXCOORD8.xy) + in.in_var_TEXCOORD8.zw;
+    out.gl_Position = VertexUniforms.ViewProj * _141;
+    out.out_var_TEXCOORD0 = _141.xyz;
+    out.out_var_TEXCOORD1 = _169 * (in.in_var_TEXCOORD4.w * in.in_var_TEXCOORD5.w);
+    out.out_var_TEXCOORD2 = _179;
     out.out_var_TEXCOORD3 = in.in_var_COLOR * in.in_var_TEXCOORD7;
     out.out_var_TEXCOORD4 = in.in_var_TEXCOORD9;
     out.out_var_TEXCOORD5 = in.in_var_TEXCOORD10;
     out.out_var_TEXCOORD6 = in.in_var_TEXCOORD11;
-    out.out_var_TEXCOORD7 = _178;
-    out.out_var_TEXCOORD8 = _178;
-    out.out_var_TEXCOORD9 = _178;
-    out.out_var_TEXCOORD10 = _178;
-    out.out_var_TEXCOORD11 = _178;
-    out.out_var_TEXCOORD12 = _178;
-    out.out_var_TEXCOORD13 = _178;
+    out.out_var_TEXCOORD7 = _179;
+    out.out_var_TEXCOORD8 = _179;
+    out.out_var_TEXCOORD9 = _179;
+    out.out_var_TEXCOORD10 = _179;
+    out.out_var_TEXCOORD11 = _179;
+    out.out_var_TEXCOORD12 = _179;
+    out.out_var_TEXCOORD13 = _179;
     out.out_var_TEXCOORD14 = float3(0.0);
     return out;
 }

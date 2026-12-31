@@ -1674,8 +1674,24 @@ namespace dbc::studio::swiftui
             }
         }
         if (S.Gpu == nullptr)
-            S.Gpu = SDL_CreateGPUDevice(
-                SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_MSL | SDL_GPU_SHADERFORMAT_METALLIB, false, nullptr);
+        {
+            const SDL_PropertiesID GpuProps = SDL_CreateProperties();
+            if (GpuProps != 0)
+            {
+                const bool Configured =
+                    SDL_SetBooleanProperty(GpuProps, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true) &&
+                    SDL_SetBooleanProperty(GpuProps, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true) &&
+                    SDL_SetBooleanProperty(GpuProps, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_METALLIB_BOOLEAN, true) &&
+                    SDL_SetBooleanProperty(GpuProps, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, false) &&
+                    SDL_SetBooleanProperty(GpuProps, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_BINDLESS_BOOLEAN, false) &&
+                    SDL_SetBooleanProperty(GpuProps, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_RAYTRACING_BOOLEAN, false);
+                if (Configured)
+                {
+                    S.Gpu = SDL_CreateGPUDeviceWithProperties(GpuProps);
+                }
+                SDL_DestroyProperties(GpuProps);
+            }
+        }
         if (S.Gpu == nullptr ||
             (NewWindow && (!SDL_ClaimWindowForGPUDevice(S.Gpu, S.ViewWindow) ||
                            !SDL_SetGPUSwapchainParameters(S.Gpu, S.ViewWindow, SDL_GPU_SWAPCHAINCOMPOSITION_SDR,

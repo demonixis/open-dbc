@@ -1,0 +1,239 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct type_TextureStageUniforms
+{
+    int4 stages[8];
+};
+
+struct type_VertexUniforms
+{
+    float4x4 ViewProj;
+};
+
+struct type_ModelUniforms
+{
+    float4x4 ModelView;
+};
+
+struct EyeFragmentUniforms
+{
+    float4 dir_light_direction;
+    float4 dir_light_color;
+    float4 ambient_color;
+    float4 fog_color_dist;
+    float4 flags;
+    int4 light_counts;
+    float4 point_lights[24];
+    float4 spot_lights[18];
+};
+
+struct type_FragmentUniforms
+{
+    EyeFragmentUniforms FragmentEye;
+};
+
+struct type_MaterialUniforms
+{
+    float4 view_to_world[3];
+    float4 material_params;
+    float4 layer_heights;
+    float4 layer_slope;
+};
+
+struct PSMainSimple_out
+{
+    float4 out_var_SV_Target0 [[color(0)]];
+};
+
+struct PSMainSimple_in
+{
+    float3 in_var_TEXCOORD0 [[user(locn0)]];
+    float3 in_var_TEXCOORD1 [[user(locn1)]];
+    float2 in_var_TEXCOORD2 [[user(locn2)]];
+    float4 in_var_TEXCOORD3 [[user(locn3)]];
+    float4 in_var_TEXCOORD4 [[user(locn4)]];
+    float4 in_var_TEXCOORD5 [[user(locn5)]];
+    float4 in_var_TEXCOORD6 [[user(locn6)]];
+};
+
+fragment PSMainSimple_out PSMainSimple(PSMainSimple_in in [[stage_in]], constant type_FragmentUniforms& FragmentUniforms [[buffer(0)]], texture2d<float> tex0 [[texture(0)]], sampler sampler0 [[sampler(0)]])
+{
+    PSMainSimple_out out = {};
+    float4 _405;
+    do
+    {
+        if (in.in_var_TEXCOORD4.w > 0.5)
+        {
+            float4 _141 = float4(in.in_var_TEXCOORD2.x);
+            _405 = mix(mix(in.in_var_TEXCOORD3, in.in_var_TEXCOORD4, _141), mix(in.in_var_TEXCOORD6, in.in_var_TEXCOORD5, _141), float4(in.in_var_TEXCOORD2.y));
+            break;
+        }
+        float4 _151 = tex0.sample(sampler0, in.in_var_TEXCOORD2);
+        float4 _153 = fast::clamp(_151 * in.in_var_TEXCOORD3, float4(0.0), float4(1.0));
+        float4 _160;
+        if (in.in_var_TEXCOORD4.w < (-0.5))
+        {
+            float4 _159 = _153;
+            _159.w = fast::clamp((-1.0) - in.in_var_TEXCOORD4.w, 0.0, 1.0);
+            _160 = _159;
+        }
+        else
+        {
+            _160 = _153;
+        }
+        bool _173;
+        if (!(_160.w <= 0.001000000047497451305389404296875))
+        {
+            bool _172;
+            if (in.in_var_TEXCOORD6.w > 0.0)
+            {
+                _172 = _160.w < in.in_var_TEXCOORD6.w;
+            }
+            else
+            {
+                _172 = false;
+            }
+            _173 = _172;
+        }
+        else
+        {
+            _173 = true;
+        }
+        if (_173)
+        {
+            discard_fragment();
+        }
+        float4 _404;
+        do
+        {
+            float _178 = length(in.in_var_TEXCOORD1);
+            if (_178 <= 0.00999999977648258209228515625)
+            {
+                float3 _204;
+                if (FragmentUniforms.FragmentEye.flags.y > 0.5)
+                {
+                    float _187 = length(in.in_var_TEXCOORD0);
+                    float _190 = FragmentUniforms.FragmentEye.fog_color_dist.w - FragmentUniforms.FragmentEye.dir_light_direction.w;
+                    float _200;
+                    if (abs(_190) > 9.9999999747524270787835121154785e-07)
+                    {
+                        _200 = fast::clamp((_187 - FragmentUniforms.FragmentEye.dir_light_direction.w) / _190, 0.0, 1.0);
+                    }
+                    else
+                    {
+                        _200 = step(FragmentUniforms.FragmentEye.dir_light_direction.w, _187);
+                    }
+                    _204 = mix(_160.xyz, FragmentUniforms.FragmentEye.fog_color_dist.xyz, float3(_200));
+                }
+                else
+                {
+                    _204 = _160.xyz;
+                }
+                _404 = float4(powr(precise::max(_204, float3(0.0)), float3(0.4545454680919647216796875)), _160.w);
+                break;
+            }
+            float _211 = fast::clamp(_178, 0.0, 10.0);
+            float3 _213 = in.in_var_TEXCOORD1 / float3(_178);
+            float3 _215 = fast::normalize(-in.in_var_TEXCOORD0);
+            float _218 = precise::max(in.in_var_TEXCOORD5.w, 1.0);
+            float3 _225 = (FragmentUniforms.FragmentEye.ambient_color.xyz * FragmentUniforms.FragmentEye.ambient_color.w) * powr(precise::max(in.in_var_TEXCOORD4.xyz, float3(0.0)), float3(2.2000000476837158203125));
+            float3 _246;
+            float3 _247;
+            if (FragmentUniforms.FragmentEye.dir_light_color.w > 0.0)
+            {
+                float3 _231 = -FragmentUniforms.FragmentEye.dir_light_direction.xyz;
+                _246 = ((FragmentUniforms.FragmentEye.dir_light_color.xyz * powr(precise::max(dot(_213, fast::normalize(_231 + _215)), 0.0), _218)) * 0.1500000059604644775390625) * _211;
+                _247 = _225 + ((FragmentUniforms.FragmentEye.dir_light_color.xyz * precise::max(dot(_213, _231), 0.0)) * _211);
+            }
+            else
+            {
+                _246 = float3(0.0);
+                _247 = _225;
+            }
+            float3 _250;
+            float3 _253;
+            _250 = _246;
+            _253 = _247;
+            float3 _251;
+            float3 _254;
+            for (int _255 = 0; _255 < FragmentUniforms.FragmentEye.light_counts.x; _250 = _251, _253 = _254, _255++)
+            {
+                int _260 = _255 * 2;
+                float3 _267 = FragmentUniforms.FragmentEye.point_lights[_260].xyz - in.in_var_TEXCOORD0;
+                float _268 = length(_267);
+                if (_268 < FragmentUniforms.FragmentEye.point_lights[_260].w)
+                {
+                    float3 _275 = _267 / float3(precise::max(_268, 9.9999997473787516355514526367188e-05));
+                    float _278 = fast::clamp(1.0 - (_268 / FragmentUniforms.FragmentEye.point_lights[_260].w), 0.0, 1.0);
+                    float _279 = _278 * _278;
+                    _251 = _250 + ((((FragmentUniforms.FragmentEye.point_lights[_260 + 1].xyz * powr(precise::max(dot(_213, fast::normalize(_275 + _215)), 0.0), _218)) * 0.1500000059604644775390625) * _279) * _211);
+                    _254 = _253 + (((FragmentUniforms.FragmentEye.point_lights[_260 + 1].xyz * precise::max(dot(_213, _275), 0.0)) * _279) * _211);
+                }
+                else
+                {
+                    _251 = _250;
+                    _254 = _253;
+                }
+            }
+            float3 _299;
+            float3 _302;
+            _299 = _250;
+            _302 = _253;
+            float3 _300;
+            float3 _303;
+            for (int _304 = 0; _304 < FragmentUniforms.FragmentEye.light_counts.y; _299 = _300, _302 = _303, _304++)
+            {
+                int _309 = _304 * 3;
+                int _312 = _309 + 1;
+                int _315 = _309 + 2;
+                float3 _319 = FragmentUniforms.FragmentEye.spot_lights[_309].xyz - in.in_var_TEXCOORD0;
+                float _320 = length(_319);
+                if (_320 < FragmentUniforms.FragmentEye.spot_lights[_309].w)
+                {
+                    float3 _327 = _319 / float3(precise::max(_320, 9.9999997473787516355514526367188e-05));
+                    float _337 = fast::clamp((dot(-_327, FragmentUniforms.FragmentEye.spot_lights[_312].xyz) - FragmentUniforms.FragmentEye.spot_lights[_315].w) / precise::max(FragmentUniforms.FragmentEye.spot_lights[_312].w - FragmentUniforms.FragmentEye.spot_lights[_315].w, 9.9999997473787516355514526367188e-05), 0.0, 1.0);
+                    float _340 = fast::clamp(1.0 - (_320 / FragmentUniforms.FragmentEye.spot_lights[_309].w), 0.0, 1.0);
+                    float _341 = _340 * _340;
+                    _300 = _299 + (((((FragmentUniforms.FragmentEye.spot_lights[_315].xyz * powr(precise::max(dot(_213, fast::normalize(_327 + _215)), 0.0), _218)) * 0.1500000059604644775390625) * _341) * _337) * _211);
+                    _303 = _302 + ((((FragmentUniforms.FragmentEye.spot_lights[_315].xyz * precise::max(dot(_213, _327), 0.0)) * _341) * _337) * _211);
+                }
+                else
+                {
+                    _300 = _299;
+                    _303 = _302;
+                }
+            }
+            float3 _375 = ((_160.xyz * fast::clamp(_302, float3(0.0), float3(precise::max(2.0, 2.0 * _211)))) + (_299 * powr(precise::max(in.in_var_TEXCOORD5.xyz, float3(0.0)), float3(2.2000000476837158203125)))) + powr(precise::max(in.in_var_TEXCOORD6.xyz, float3(0.0)), float3(2.2000000476837158203125));
+            float3 _397;
+            if (FragmentUniforms.FragmentEye.flags.y > 0.5)
+            {
+                float _380 = length(in.in_var_TEXCOORD0);
+                float _383 = FragmentUniforms.FragmentEye.fog_color_dist.w - FragmentUniforms.FragmentEye.dir_light_direction.w;
+                float _393;
+                if (abs(_383) > 9.9999999747524270787835121154785e-07)
+                {
+                    _393 = fast::clamp((_380 - FragmentUniforms.FragmentEye.dir_light_direction.w) / _383, 0.0, 1.0);
+                }
+                else
+                {
+                    _393 = step(FragmentUniforms.FragmentEye.dir_light_direction.w, _380);
+                }
+                _397 = mix(_375, FragmentUniforms.FragmentEye.fog_color_dist.xyz, float3(_393));
+            }
+            else
+            {
+                _397 = _375;
+            }
+            _404 = float4(powr(precise::max(_397, float3(0.0)), float3(0.4545454680919647216796875)), _160.w);
+            break;
+        } while(false);
+        _405 = _404;
+        break;
+    } while(false);
+    out.out_var_SV_Target0 = _405;
+    return out;
+}
+

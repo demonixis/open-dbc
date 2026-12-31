@@ -191,20 +191,30 @@ namespace dbc
         SDL_GetWindowSize(Window_, &WindowWidth_, &WindowHeight_);
 #endif
 
-        SDL_GPUShaderFormat ShaderFormats = SDL_GPU_SHADERFORMAT_SPIRV;
-        [[maybe_unused]] const char* GpuDriver = "vulkan";
+        const char* GpuDriver = "vulkan";
 #if defined(__APPLE__)
-        ShaderFormats = SDL_GPU_SHADERFORMAT_MSL;
         GpuDriver = "metal";
 #endif
 
         auto& Gpu = Kernel_.Gpu();
         const auto SetupDevice = [&]()
         {
-            if (!Gpu.GpuDevice() || !SDL_ClaimWindowForGPUDevice(Gpu.GpuDevice(), Window_))
+            if (!Gpu.GpuDevice())
+            {
                 return false;
-            Gpu.Renderer() = SDL_CreateGPURenderer(Gpu.GpuDevice(), nullptr);
-            return Gpu.Renderer() && Gpu.CreateGpuWhiteTexture() && Gpu.CreateGpuPipeline();
+            }
+#if !defined(SDL_PLATFORM_ANDROID) && !defined(SDL_PLATFORM_IOS) && !defined(SDL_PLATFORM_TVOS)
+            if (!SDL_SetGPUAllowedFramesInFlight(Gpu.GpuDevice(), 3))
+            {
+                DBC_LOG_WARN("SDL_SetGPUAllowedFramesInFlight(3) failed: {}", SDL_GetError());
+            }
+#endif
+            if (!SDL_ClaimWindowForGPUDevice(Gpu.GpuDevice(), Window_))
+            {
+                return false;
+            }
+            Gpu.QueryCapabilities();
+            return Gpu.CreateGpuWhiteTexture() && Gpu.CreateGpuPipeline();
         };
         Gpu.GpuDevice() = Kernel_.Vr().CreateDevice();
         bool Ready = Gpu.GpuDevice() && SetupDevice();
@@ -221,7 +231,18 @@ namespace dbc
 #else
             constexpr bool GpuDebugMode = true;
 #endif
-            Gpu.GpuDevice() = SDL_CreateGPUDevice(ShaderFormats, GpuDebugMode, GpuDriver);
+            const std::vector<std::byte> PipelineCache =
+                SDL_strcmp(GpuDriver, "vulkan") == 0 ? GraphicsDeviceSystem::LoadPipelineCacheData()
+                                                     : std::vector<std::byte>{};
+            const SDL_PropertiesID Props = SDL_CreateProperties();
+            if (Props != 0)
+            {
+                if (GraphicsDeviceSystem::ConfigureDeviceProperties(Props, GpuDriver, GpuDebugMode, PipelineCache))
+                {
+                    Gpu.GpuDevice() = SDL_CreateGPUDeviceWithProperties(Props);
+                }
+                SDL_DestroyProperties(Props);
+            }
             Ready = SetupDevice();
             if (!Ready)
             {
@@ -230,15 +251,11 @@ namespace dbc
             }
         }
 
-        if (!Kernel_.Gpu().Renderer())
+        if (!Kernel_.Gpu().GpuDevice() || !Kernel_.Gpu().GpuPipeline())
         {
             DBC_LOG_ERROR("No SDL_GPU renderer is available");
             Shutdown();
             return false;
-        }
-        if (Kernel_.Gpu().Renderer())
-        {
-            SDL_SetRenderDrawBlendMode(Kernel_.Gpu().Renderer(), SDL_BLENDMODE_BLEND);
         }
         CameraAspect_ = static_cast<float>(WindowWidth_) / std::max(1, WindowHeight_);
         Kernel_.Renderer().InvalidateTriCache();

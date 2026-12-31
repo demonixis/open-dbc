@@ -567,6 +567,7 @@ namespace dbc
         int NextY = 1;
         int RowH = 0;
         bool Dirty = false;
+        SDL_Rect DirtyRect{0, 0, 0, 0};
         std::unordered_map<std::string, TextGlyph> Glyphs;
     };
 
@@ -644,6 +645,21 @@ namespace dbc
         std::array<float, 4> LayerHeights{};
         std::array<float, 4> LayerSlope{};
 
+        [[nodiscard]] bool IsSimpleSingleStage() const
+        {
+            if (EffectId != 0 || BuiltInEffect != 0 || Stage1UvScale[0] != 0.0f || TextureBlendModes[0] != 4 ||
+                TextureCubeModes[0])
+                return false;
+            for (std::size_t Stage = 1; Stage < TextureBlendModes.size(); ++Stage)
+            {
+                if (TextureBlendModes[Stage] == 1)
+                    break;
+                if (TextureBlendModes[Stage] != 0)
+                    return false;
+            }
+            return true;
+        }
+
         bool operator==(const SurfaceStyle& Other) const
         {
             return Wireframe == Other.Wireframe && Fog == Other.Fog && BlackFog == Other.BlackFog &&
@@ -676,6 +692,7 @@ namespace dbc
         bool ObjectOrdered = false;
         float ObjectOrder = 0.0f;
         bool Is2d = false;
+        bool OpaqueAlpha = false;
         SurfaceStyle Style{};
         float Pos[3][3]{};
         float Normal[3][3]{};
@@ -741,6 +758,8 @@ namespace dbc
         int MatrixGhostMode = -1;
         bool DepthTest = true;
         bool DepthWrite = true;
+        bool OpaqueAlpha = false;
+        uint32_t StyleHash = 0;
         SurfaceStyle Style{};
         std::array<SDL_GPUTexture*, 7> AuxiliaryTextures{};
         SDL_GPUTexture* CubeTexture = nullptr;

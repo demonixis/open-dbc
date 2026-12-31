@@ -208,14 +208,17 @@ set(SDL_DUMMYAUDIO   ON  CACHE BOOL "" FORCE)
 set(SDL_DUMMYVIDEO   OFF CACHE BOOL "" FORCE)
 set(SDL_OFFSCREEN    OFF CACHE BOOL "" FORCE)
 set(SDL_VIRTUAL_JOYSTICK ON CACHE BOOL "" FORCE)
-if(NOT ANDROID AND NOT IOS)
+set(SDL_WEBGPU OFF CACHE BOOL "" FORCE)
+if(IOS)
+    set(SDL_GPU_OPENXR OFF CACHE BOOL "" FORCE)
+else()
     set(SDL_VULKAN ON CACHE BOOL "" FORCE)
     set(SDL_GPU_OPENXR ON CACHE BOOL "" FORCE)
 endif()
 
 opendbc_fetch_dependency(SDL3
-  https://github.com/libsdl-org/SDL.git
-  c1ef7793c75c2bde6321ec0c9894ea0b2a7694fe
+  https://github.com/demonixis/SDL.git
+  f22416ea67549f47277b2aaabd6136a4ff07f266
   PATCH_COMMAND ${CMAKE_COMMAND}
                 -DOPENDBC_GIT_EXECUTABLE=${GIT_EXECUTABLE}
                 -DOPENDBC_PATCH_SOURCE_DIR=<SOURCE_DIR>
@@ -233,7 +236,7 @@ function(opendbc_configure_openxr)
     set(BUILD_CONFORMANCE_TESTS OFF)
     opendbc_fetch_dependency(opendbc_openxr
         https://github.com/KhronosGroup/OpenXR-SDK.git
-        105a2a674cd7aae85de8d6a43f2d2cbdaa80af60)
+        24a1f2b92d212501a2b1b8d30ffd53abf55fcfa8)
     FetchContent_MakeAvailable(opendbc_openxr)
     set(OPENDBC_OPENXR_SOURCE_DIR "${opendbc_openxr_SOURCE_DIR}" PARENT_SCOPE)
 endfunction()
@@ -544,9 +547,24 @@ set(OPENDBC_SHADER_SOURCE_DIR "${PROJECT_SOURCE_DIR}/shaders")
 set(OPENDBC_SHADER_OUTPUT_DIR "${CMAKE_BINARY_DIR}/shaders")
 set(OPENDBC_SHADER_FILES
     dbclassic_tri.vert.spv dbclassic_tri.frag.spv dbclassic_tri.vert.msl dbclassic_tri.frag.msl
+    dbclassic_tri_opaque.frag.spv dbclassic_tri_opaque.frag.msl
+    dbclassic_tri_simple.frag.spv dbclassic_tri_simple.frag.msl
+    dbclassic_tri_simple_opaque.frag.spv dbclassic_tri_simple_opaque.frag.msl
     dbclassic_mesh.vert.spv dbclassic_mesh.vert.msl
+    dbclassic_mesh_simple.vert.spv dbclassic_mesh_simple.vert.msl
+    dbclassic_tri_multiview.vert.spv dbclassic_tri_multiview.frag.spv dbclassic_tri_multiview.vert.msl dbclassic_tri_multiview.frag.msl
+    dbclassic_tri_opaque_multiview.frag.spv dbclassic_tri_opaque_multiview.frag.msl
+    dbclassic_tri_simple_multiview.frag.spv dbclassic_tri_simple_multiview.frag.msl
+    dbclassic_tri_simple_opaque_multiview.frag.spv dbclassic_tri_simple_opaque_multiview.frag.msl
+    dbclassic_mesh_multiview.vert.spv dbclassic_mesh_multiview.vert.msl
+    dbclassic_mesh_simple_multiview.vert.spv dbclassic_mesh_simple_multiview.vert.msl
     shadow_volume.vert.spv shadow_volume.frag.spv shadow_volume.vert.msl shadow_volume.frag.msl
-    vr_transfer.vert.spv vr_transfer.frag.spv vr_transfer.vert.msl vr_transfer.frag.msl)
+    shadow_volume_multiview.vert.spv shadow_volume_multiview.frag.spv shadow_volume_multiview.vert.msl shadow_volume_multiview.frag.msl
+    vr_transfer.vert.spv vr_transfer.frag.spv vr_transfer.vert.msl vr_transfer.frag.msl
+    vr_transfer_array.vert.spv vr_transfer_array.frag.spv vr_transfer_array.vert.msl vr_transfer_array.frag.msl
+    vr_spacewarp.vert.spv vr_spacewarp.frag.spv vr_spacewarp.vert.msl vr_spacewarp.frag.msl
+    vr_spacewarp_mesh.vert.spv vr_spacewarp_mesh.vert.msl
+    vr_spacewarp_sky.vert.spv vr_spacewarp_sky.vert.msl)
 list(TRANSFORM OPENDBC_SHADER_FILES PREPEND "${OPENDBC_SHADER_OUTPUT_DIR}/" OUTPUT_VARIABLE OPENDBC_SHADER_OUTPUTS)
 list(TRANSFORM OPENDBC_SHADER_FILES PREPEND "${OPENDBC_SHADER_SOURCE_DIR}/" OUTPUT_VARIABLE OPENDBC_CANONICAL_SHADERS)
 
@@ -666,7 +684,7 @@ function(dbc_mark_system_includes)
 endfunction()
 dbc_mark_system_includes(SDL3::SDL3 SDL3_image::SDL3_image SDL3_mixer::SDL3_mixer SDL3_ttf::SDL3_ttf
     assimp::assimp glm::glm spdlog::spdlog_header_only unordered_dense::unordered_dense
-    SDL3_shadercross::SDL3_shadercross nlohmann_json::nlohmann_json)
+    SDL3_shadercross::SDL3_shadercross spirv-cross-c nlohmann_json::nlohmann_json)
 
 # Declared after the dependencies: DXC defines _USE_MATH_DEFINES itself and builds with /WX.
 add_compile_definitions(

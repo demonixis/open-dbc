@@ -9,32 +9,40 @@ namespace dbc
     // Whether two GPU mesh draws can be instances of one draw call.
     [[nodiscard]] bool SameGpuMeshDraw(const GpuMeshDraw& A, const GpuMeshDraw& B)
     {
-        return A.Geometry == B.Geometry && A.Texture == B.Texture && A.Cull == B.Cull && A.StyleHash == B.StyleHash &&
+        return A.Geometry == B.Geometry && A.Texture == B.Texture && A.Cull == B.Cull &&
+               A.OpaqueAlpha == B.OpaqueAlpha && A.StyleHash == B.StyleHash &&
                A.AuxiliaryTextures == B.AuxiliaryTextures && A.CubeTexture == B.CubeTexture && A.Style == B.Style;
     }
 
     // Brings together the draws that one instanced call can make. Their order is otherwise free: GPU meshes are
     // opaque and depth tested.
-    void GroupGpuMeshDraws(std::vector<GpuMeshDraw>& Draws)
+    void GroupGpuMeshDraws(std::vector<GpuMeshDraw>& Draws, std::vector<GpuMeshInstance>& OutInstances)
     {
-        // Compact keys are sorted, then each draw moves once, along the cycles of the permutation.
-        using Key = std::tuple<uint64_t, uint32_t, bool, uintptr_t, uintptr_t, std::size_t>;
-        std::vector<Key> Keys(Draws.size());
+        OutInstances.clear();
+        if (Draws.empty())
+            return;
+        // Compact keys sorted by pipeline state, texture bindings, then geometry so identical groups stay
+        // contiguous for instancing while minimizing pipeline and sampler rebinds across groups.
+        using Key = std::tuple<uint32_t, uint8_t, uintptr_t, uintptr_t, uint64_t, std::size_t>;
+        static thread_local std::vector<Key> Keys;
+        static thread_local std::vector<std::size_t> Source;
+        Keys.resize(Draws.size());
         for (std::size_t Index = 0; Index < Draws.size(); ++Index)
         {
             const GpuMeshDraw& Draw = Draws[Index];
             uintptr_t Maps = reinterpret_cast<uintptr_t>(Draw.CubeTexture);
             for (const SDL_GPUTexture* Texture : Draw.AuxiliaryTextures)
                 Maps = Maps * 31 + reinterpret_cast<uintptr_t>(Texture);
-            Keys[Index] = {Draw.Geometry->Revision,
-                           Draw.StyleHash,
-                           Draw.Cull,
+            const uint8_t Flags = static_cast<uint8_t>((Draw.Cull ? 1u : 0u) | (Draw.OpaqueAlpha ? 2u : 0u));
+            Keys[Index] = {Draw.StyleHash,
+                           Flags,
                            reinterpret_cast<uintptr_t>(Draw.Texture),
                            Maps,
+                           Draw.Geometry->Revision,
                            Index};
         }
         std::sort(Keys.begin(), Keys.end());
-        std::vector<std::size_t> Source(Draws.size());
+        Source.resize(Draws.size());
         for (std::size_t Position = 0; Position < Keys.size(); ++Position)
             Source[Position] = std::get<5>(Keys[Position]);
         for (std::size_t Start = 0; Start < Source.size(); ++Start)
@@ -53,6 +61,10 @@ namespace dbc
             Draws[Position] = std::move(Moved);
             Source[Position] = Position;
         }
+        // Pack contiguous instances for single-memcpy upload.
+        OutInstances.resize(Draws.size());
+        for (std::size_t Index = 0; Index < Draws.size(); ++Index)
+            OutInstances[Index] = Draws[Index].Instance;
     }
 
     RendererSystem::GpuMeshBuffers* RendererSystem::GpuMeshEntry(const std::shared_ptr<const MeshGeometry>& Source)
@@ -166,6 +178,8 @@ namespace dbc
                 GpuBatch Batch;
                 // Like CPU triangles, an untextured mesh draws with the white texture.
                 Batch.Texture = Draw.Texture ? Draw.Texture : WhiteGpuTexture(Kernel_);
+                Batch.OpaqueAlpha = Draw.OpaqueAlpha;
+                Batch.StyleHash = Draw.StyleHash;
                 Batch.Style = Draw.Style;
                 Batch.AuxiliaryTextures = Draw.AuxiliaryTextures;
                 Batch.CubeTexture = Draw.CubeTexture;
@@ -182,26 +196,26 @@ namespace dbc
         }
     }
 
-    SDL_GPUTransferBuffer* RendererSystem::MeshTransferBuffer(std::size_t Bytes)
+    SDL_GPUTransferBuffer* RendererSystem::StaticUploadTransferBuffer(std::size_t Bytes)
     {
-        if (GpuMeshTransfer_ && GpuMeshTransferCapacity_ >= Bytes)
-            return GpuMeshTransfer_;
+        if (StaticUploadTransfer_ && StaticUploadTransferCapacity_ >= Bytes)
+            return StaticUploadTransfer_;
         SDL_GPUDevice* Device = Kernel_.Gpu().GpuDevice();
-        if (GpuMeshTransfer_)
-            SDL_ReleaseGPUTransferBuffer(Device, GpuMeshTransfer_);
+        if (StaticUploadTransfer_)
+            SDL_ReleaseGPUTransferBuffer(Device, StaticUploadTransfer_);
         SDL_GPUTransferBufferCreateInfo Info{};
         Info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
         Info.size = static_cast<Uint32>(
-            std::min<std::size_t>(std::max<std::size_t>(Bytes, std::size_t{GpuMeshTransferCapacity_} * 2),
+            std::min<std::size_t>(std::max<std::size_t>(Bytes, std::size_t{StaticUploadTransferCapacity_} * 2),
                                   std::numeric_limits<Uint32>::max()));
-        GpuMeshTransfer_ = SDL_CreateGPUTransferBuffer(Device, &Info);
-        GpuMeshTransferCapacity_ = GpuMeshTransfer_ ? Info.size : 0;
-        if (!GpuMeshTransfer_)
-            ReportRenderError(std::string("mesh transfer buffer creation failed: ") + SDL_GetError());
-        return GpuMeshTransfer_;
+        StaticUploadTransfer_ = SDL_CreateGPUTransferBuffer(Device, &Info);
+        StaticUploadTransferCapacity_ = StaticUploadTransfer_ ? Info.size : 0;
+        if (!StaticUploadTransfer_)
+            ReportRenderError(std::string("static upload transfer buffer creation failed: ") + SDL_GetError());
+        return StaticUploadTransfer_;
     }
 
-    bool RendererSystem::UploadGpuMeshes(SDL_GPUCommandBuffer* Cmd)
+    std::size_t RendererSystem::PendingGpuMeshBytes() const
     {
         std::size_t Bytes = 0;
         for (const auto& [Revision, Entry] : GpuMeshes_)
@@ -210,23 +224,11 @@ namespace dbc
             Bytes +=
                 Entry.PendingVertices.size() * sizeof(GpuMeshVertex) + Entry.PendingIndices.size() * sizeof(uint32_t);
         }
-        if (Bytes == 0)
-            return true;
-        SDL_GPUDevice* Device = Kernel_.Gpu().GpuDevice();
-        if (!Device || !Cmd)
-            return false;
-        if (Bytes > std::numeric_limits<Uint32>::max())
-        {
-            ReportRenderError("mesh geometry exceeds the GPU transfer limit");
-            return false;
-        }
-        if (!MeshTransferBuffer(Bytes))
-            return false;
+        return Bytes;
+    }
 
-        auto* Mapped = static_cast<std::byte*>(SDL_MapGPUTransferBuffer(Device, GpuMeshTransfer_, true));
-        if (!Mapped)
-            return false;
-        std::size_t Offset = 0;
+    void RendererSystem::StagePendingGpuMeshes(std::byte* Mapped, std::size_t& Offset) const
+    {
         for (const auto& [Revision, Entry] : GpuMeshes_)
         {
             (void)Revision;
@@ -238,12 +240,11 @@ namespace dbc
             SDL_memcpy(Mapped + Offset + VertexBytes, Entry.PendingIndices.data(), IndexBytes);
             Offset += VertexBytes + IndexBytes;
         }
-        SDL_UnmapGPUTransferBuffer(Device, GpuMeshTransfer_);
+    }
 
-        SDL_GPUCopyPass* Copy = SDL_BeginGPUCopyPass(Cmd);
-        if (!Copy)
-            return false;
-        Offset = 0;
+    void RendererSystem::EncodePendingGpuMeshes(SDL_GPUCopyPass* Copy, SDL_GPUTransferBuffer* Transfer,
+                                                std::size_t& Offset)
+    {
         for (auto& [Revision, Entry] : GpuMeshes_)
         {
             (void)Revision;
@@ -251,19 +252,16 @@ namespace dbc
             const auto IndexBytes = static_cast<Uint32>(Entry.PendingIndices.size() * sizeof(uint32_t));
             if (VertexBytes == 0)
                 continue;
-            const SDL_GPUTransferBufferLocation VertexSource{GpuMeshTransfer_, static_cast<Uint32>(Offset)};
+            const SDL_GPUTransferBufferLocation VertexSource{Transfer, static_cast<Uint32>(Offset)};
             const SDL_GPUBufferRegion VertexDestination{Entry.Vertices, 0, VertexBytes};
             SDL_UploadToGPUBuffer(Copy, &VertexSource, &VertexDestination, false);
-            const SDL_GPUTransferBufferLocation IndexSource{GpuMeshTransfer_,
-                                                            static_cast<Uint32>(Offset + VertexBytes)};
+            const SDL_GPUTransferBufferLocation IndexSource{Transfer, static_cast<Uint32>(Offset + VertexBytes)};
             const SDL_GPUBufferRegion IndexDestination{Entry.Indices, 0, IndexBytes};
             SDL_UploadToGPUBuffer(Copy, &IndexSource, &IndexDestination, false);
             Offset += VertexBytes + IndexBytes;
             Entry.PendingVertices = {};
             Entry.PendingIndices = {};
         }
-        SDL_EndGPUCopyPass(Copy);
-        return true;
     }
 
     void RendererSystem::ReleaseUnusedGpuMeshes()
@@ -301,11 +299,11 @@ namespace dbc
                 if (Entry.Indices)
                     SDL_ReleaseGPUBuffer(Device, Entry.Indices);
             }
-            if (GpuMeshTransfer_)
-                SDL_ReleaseGPUTransferBuffer(Device, GpuMeshTransfer_);
+            if (StaticUploadTransfer_)
+                SDL_ReleaseGPUTransferBuffer(Device, StaticUploadTransfer_);
         }
         GpuMeshes_.clear();
-        GpuMeshTransfer_ = nullptr;
-        GpuMeshTransferCapacity_ = 0;
+        StaticUploadTransfer_ = nullptr;
+        StaticUploadTransferCapacity_ = 0;
     }
 } // namespace dbc

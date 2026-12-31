@@ -10,6 +10,7 @@
 #include "terrain_mesh.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -23,6 +24,14 @@ namespace dbc
 {
     namespace
     {
+        constexpr std::size_t KMaxPipelineCacheBytes = 64u * 1024u * 1024u;
+
+        bool IsSrgbFormat(SDL_GPUTextureFormat Format)
+        {
+            return Format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB ||
+                   Format == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB;
+        }
+
         bool ContainsLegacyShaderAssembly(const std::filesystem::path& Path)
         {
             std::error_code Error;
@@ -50,35 +59,505 @@ namespace dbc
     GraphicsDeviceSystem::~GraphicsDeviceSystem()
     {
         // GPU resources are released by DestroyGpuBackend() before kernel destruction.
-        // We just null out pointers here for safety.
         Renderer_ = nullptr;
         GpuDevice_ = nullptr;
         GpuPipeline_ = nullptr;
-        GpuPipelineAlphaWrite_ = nullptr;
-        GpuPipelineTransparent_ = nullptr;
-        GpuPipelineAdditive_ = nullptr;
-        GpuPipelineWireframe_ = nullptr;
-        GpuPipelineAlphaWriteWireframe_ = nullptr;
-        GpuPipelineTransparentWireframe_ = nullptr;
-        GpuPipelineAdditiveWireframe_ = nullptr;
-        GpuSurfaceOpaqueNoDepthPipelines_.fill(nullptr);
-        GpuTerrainPipelines_.fill(nullptr);
-        GpuMeshPipelines_.fill(nullptr);
-        GpuSurfaceGhostPipelines_.fill(nullptr);
+        FinalColorTransferPipeline_ = nullptr;
+        EngineShaders_.fill(nullptr);
+        Pipelines_.clear();
         GpuSampler_ = nullptr;
         GpuSamplerNearest_ = nullptr;
         GpuSurfaceSamplers_.fill(nullptr);
         GpuVertexBuffer_ = nullptr;
         GpuTransferBuffer_ = nullptr;
+        TextureUploadTransfer_ = nullptr;
+        DynamicBuffers_.fill(nullptr);
+        DynamicMapped_.fill(nullptr);
+        DynamicCapacities_.fill(0);
         GpuDepthTexture_[0] = nullptr;
         GpuDepthTexture_[1] = nullptr;
+        GpuStorableDepthTexture_[0] = nullptr;
+        GpuStorableDepthTexture_[1] = nullptr;
         GpuCaptureTexture_ = nullptr;
         GpuFinalColorTexture_ = nullptr;
-        GpuCaptureSdlTexture_ = nullptr;
-        GpuFinalColorSdlTexture_ = nullptr;
         WhiteTexture_ = nullptr;
         WhiteGpuTexture_ = nullptr;
         WhiteCubeGpuTexture_ = nullptr;
+        TimestampPool_ = nullptr;
+    }
+
+    // -----------------------------------------------------------------------
+    // Device properties, capabilities, Vulkan pipeline cache & GPU timing
+    // -----------------------------------------------------------------------
+
+    bool GraphicsDeviceSystem::ConfigureDeviceProperties(SDL_PropertiesID Props, const char* Driver, bool DebugMode,
+                                                         std::span<const std::byte> PipelineCache)
+    {
+        if (Props == 0 || !Driver || Driver[0] == '\0')
+            return false;
+        const bool IsMetal = SDL_strcmp(Driver, "metal") == 0;
+        const bool IsVulkan = SDL_strcmp(Driver, "vulkan") == 0;
+        const char* ShaderFormatProp = IsMetal ? SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN
+                                               : SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN;
+        bool Ok = SDL_SetStringProperty(Props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, Driver) &&
+                  SDL_SetBooleanProperty(Props, ShaderFormatProp, true) &&
+                  SDL_SetBooleanProperty(Props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, DebugMode) &&
+                  SDL_SetBooleanProperty(Props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_BINDLESS_BOOLEAN, false) &&
+                  SDL_SetBooleanProperty(Props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_RAYTRACING_BOOLEAN, false) &&
+                  SDL_SetBooleanProperty(Props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, false);
+        if (Ok && IsVulkan && !PipelineCache.empty())
+        {
+            Ok = SDL_SetPointerProperty(Props, SDL_PROP_GPU_DEVICE_CREATE_PIPELINE_CACHE_DATA_POINTER,
+                                        const_cast<std::byte*>(PipelineCache.data())) &&
+                 SDL_SetNumberProperty(Props, SDL_PROP_GPU_DEVICE_CREATE_PIPELINE_CACHE_SIZE_NUMBER,
+                                       static_cast<Sint64>(PipelineCache.size()));
+        }
+        return Ok;
+    }
+
+    std::string GraphicsDeviceSystem::DefaultPipelineCachePath()
+    {
+        char* Pref = SDL_GetPrefPath("OpenDBC", "cache");
+        if (!Pref)
+            return {};
+        std::string Path(Pref);
+        SDL_free(Pref);
+        Path += "vulkan_pipeline_cache.bin";
+        return Path;
+    }
+
+    std::vector<std::byte> GraphicsDeviceSystem::LoadPipelineCacheData(const std::string& Path)
+    {
+        const std::string Resolved = Path.empty() ? DefaultPipelineCachePath() : Path;
+        if (Resolved.empty())
+            return {};
+        std::size_t Size = 0;
+        void* Raw = SDL_LoadFile(Resolved.c_str(), &Size);
+        if (!Raw)
+            return {};
+        std::vector<std::byte> Bytes;
+        if (Size > 0 && Size <= KMaxPipelineCacheBytes)
+        {
+            const auto* Begin = static_cast<const std::byte*>(Raw);
+            Bytes.assign(Begin, Begin + Size);
+        }
+        SDL_free(Raw);
+        return Bytes;
+    }
+
+    void GraphicsDeviceSystem::SetPipelineCachePath(std::string Path)
+    {
+        PipelineCachePath_ = std::move(Path);
+        LastSavedPipelineCacheSize_ = 0;
+    }
+
+    bool GraphicsDeviceSystem::SavePipelineCache()
+    {
+        if (!GpuDevice_ || !Capabilities_.PipelineCache)
+            return false;
+        const std::string TargetPath = PipelineCachePath_.empty() ? DefaultPipelineCachePath() : PipelineCachePath_;
+        if (TargetPath.empty())
+            return false;
+        std::size_t Size = 0;
+        void* Data = SDL_GetGPUPipelineCacheData(GpuDevice_, &Size);
+        if (!Data)
+            return false;
+        if (Size == 0 || Size > KMaxPipelineCacheBytes || Size == LastSavedPipelineCacheSize_)
+        {
+            SDL_free(Data);
+            return Size > 0 && Size == LastSavedPipelineCacheSize_;
+        }
+        const std::string TempPath = TargetPath + ".tmp";
+        const bool Saved =
+            SDL_SaveFile(TempPath.c_str(), Data, Size) && SDL_RenamePath(TempPath.c_str(), TargetPath.c_str());
+        SDL_free(Data);
+        if (!Saved)
+        {
+            SDL_RemovePath(TempPath.c_str());
+            DBC_LOG_WARN("Cannot save GPU pipeline cache to {}: {}", TargetPath, SDL_GetError());
+            return false;
+        }
+        LastSavedPipelineCacheSize_ = Size;
+        return true;
+    }
+
+    void GraphicsDeviceSystem::QueryCapabilities()
+    {
+        Capabilities_ = {};
+        if (!GpuDevice_)
+            return;
+        const char* Driver = SDL_GetGPUDeviceDriver(GpuDevice_);
+        Capabilities_.IsMetalDriver = Driver != nullptr && SDL_strcmp(Driver, "metal") == 0;
+        Capabilities_.IsVulkanDriver = Driver != nullptr && SDL_strcmp(Driver, "vulkan") == 0;
+        const SDL_PropertiesID Props = SDL_GetGPUDeviceProperties(GpuDevice_);
+        if (Props != 0)
+        {
+            Capabilities_.TransientTextures =
+                SDL_GetBooleanProperty(Props, SDL_PROP_GPU_DEVICE_CAP_TRANSIENT_TEXTURES_BOOLEAN, false);
+            Capabilities_.PipelineCache =
+                SDL_GetBooleanProperty(Props, SDL_PROP_GPU_DEVICE_CAP_PIPELINE_CACHE_BOOLEAN, false);
+            Capabilities_.PersistentMappedBuffers =
+                SDL_GetBooleanProperty(Props, SDL_PROP_GPU_DEVICE_CAP_PERSISTENT_MAPPED_BUFFERS_BOOLEAN, false);
+            Capabilities_.CommandBufferTiming =
+                SDL_GetBooleanProperty(Props, SDL_PROP_GPU_DEVICE_CAP_COMMAND_BUFFER_TIMING_BOOLEAN, false);
+            Capabilities_.TimestampQueries =
+                SDL_GetBooleanProperty(Props, SDL_PROP_GPU_DEVICE_CAP_TIMESTAMP_QUERIES_BOOLEAN, false);
+            Capabilities_.MultiviewMsaa =
+                SDL_GetBooleanProperty(Props, SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MSAA_BOOLEAN, false);
+            const Sint64 MaxViews =
+                SDL_GetNumberProperty(Props, SDL_PROP_GPU_DEVICE_CAP_MULTIVIEW_MAX_VIEWS_NUMBER, 0);
+            Capabilities_.MultiviewMaxViews = MaxViews > 0 ? static_cast<Uint32>(MaxViews) : 0u;
+            const Sint64 MaxViewports = SDL_GetNumberProperty(Props, SDL_PROP_GPU_DEVICE_CAP_MAX_VIEWPORTS_NUMBER, 1);
+            Capabilities_.MaxViewports = MaxViewports > 0 ? static_cast<Uint32>(MaxViewports) : 1u;
+        }
+        Capabilities_.FoveationSupported = SDL_GetGPUFoveationCapabilities(GpuDevice_, &Capabilities_.Foveation);
+    }
+
+    bool GraphicsDeviceSystem::SupportsMultiview() const
+    {
+        if (!GpuDevice_ || Capabilities_.MultiviewMaxViews < 2)
+            return false;
+        constexpr auto SupportedFormats = SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_MSL;
+        return (SDL_GetGPUShaderFormats(GpuDevice_) & SupportedFormats) != 0;
+    }
+
+    bool GraphicsDeviceSystem::SupportsMultiviewMsaa() const
+    {
+        return SupportsMultiview() && Capabilities_.MultiviewMsaa;
+    }
+
+    bool GraphicsDeviceSystem::SetSwapchainPretransformAllowed(SDL_Window* Window, bool Allow)
+    {
+#if defined(SDL_GPU_HAS_SWAPCHAIN_PRETRANSFORM)
+        if (!Window)
+            return false;
+        const SDL_PropertiesID Props = SDL_GetWindowProperties(Window);
+        return Props != 0 && SDL_SetBooleanProperty(Props, SDL_PROP_GPU_SWAPCHAIN_ALLOW_PRETRANSFORM_BOOLEAN, Allow);
+#else
+        (void)Window;
+        (void)Allow;
+        return false;
+#endif
+    }
+
+    SDL_GPUSwapchainTransform GraphicsDeviceSystem::SwapchainTransform(SDL_Window* Window) const
+    {
+#if defined(SDL_GPU_HAS_SWAPCHAIN_PRETRANSFORM)
+        if (!GpuDevice_ || !Window)
+            return SDL_GPU_SWAPCHAINTRANSFORM_IDENTITY;
+        return SDL_GetGPUSwapchainTransform(GpuDevice_, Window);
+#else
+        (void)Window;
+        return SDL_GPU_SWAPCHAINTRANSFORM_IDENTITY;
+#endif
+    }
+
+    void GraphicsDeviceSystem::BeginFrameTiming(SDL_GPUCommandBuffer* Commands, bool CollectPasses)
+    {
+        if (!GpuDevice_ || !Commands || !Capabilities_.CommandBufferTiming || TimedCommands_ != nullptr)
+            return;
+        while (TimingCount_ > 0 && TimedFrames_[TimingHead_].Discard &&
+               SDL_QueryGPUFence(GpuDevice_, TimedFrames_[TimingHead_].Fence))
+        {
+            (void)PollFrameGpuTimeMs();
+        }
+        if (TimingCount_ == TimingSlots)
+            return;
+        if (!SDL_SetGPUCommandBufferTimingEnabled(Commands, true))
+        {
+            Capabilities_.CommandBufferTiming = false;
+            return;
+        }
+        const Uint32 Slot = (TimingHead_ + TimingCount_) % TimingSlots;
+        TimedFrames_[Slot].Discard = false;
+        TimedFrames_[Slot].PassCount = 0;
+        TimedFrames_[Slot].PassOverflow = 0;
+        TimedFrames_[Slot].DynamicSlot = -1;
+        if (CollectPasses && Capabilities_.TimestampQueries && !TimestampPool_)
+        {
+            TimestampPool_ = SDL_CreateGPUTimestampQueryPool(GpuDevice_, TimingSlots * MaxTimedPasses * 2u);
+            if (!TimestampPool_)
+                Capabilities_.TimestampQueries = false;
+        }
+        CollectPasses_ = CollectPasses && TimestampPool_ != nullptr;
+        if (CollectPasses_)
+            SDL_ResetGPUTimestampQueryPool(Commands, TimestampPool_, Slot * MaxTimedPasses * 2u, MaxTimedPasses * 2u);
+        TimedSlot_ = Slot;
+        TimedCommands_ = Commands;
+    }
+
+    void GraphicsDeviceSystem::BeginPassTiming(SDL_GPUCommandBuffer* Commands, std::string_view PassName)
+    {
+        if (!CollectPasses_ || !TimestampPool_ || !Commands || Commands != TimedCommands_)
+            return;
+        TimedFrame& Frame = TimedFrames_[TimedSlot_];
+        if (Frame.PassCount >= MaxTimedPasses)
+        {
+            ++Frame.PassOverflow;
+            return;
+        }
+        auto& Dst = Frame.PassNames[Frame.PassCount];
+        const std::size_t Length = std::min(PassName.size(), Dst.size() - 1);
+        std::memcpy(Dst.data(), PassName.data(), Length);
+        Dst[Length] = '\0';
+        const Uint32 BaseQuery = (TimedSlot_ * MaxTimedPasses + Frame.PassCount) * 2u;
+        SDL_SetGPUNextPassTimestamps(Commands, TimestampPool_, BaseQuery, BaseQuery + 1u);
+        ++Frame.PassCount;
+    }
+
+    void GraphicsDeviceSystem::CancelPassTiming(SDL_GPUCommandBuffer* Commands)
+    {
+        if (!CollectPasses_ || !TimestampPool_ || !Commands || Commands != TimedCommands_)
+            return;
+        TimedFrame& Frame = TimedFrames_[TimedSlot_];
+        if (Frame.PassOverflow > 0)
+        {
+            --Frame.PassOverflow;
+            return;
+        }
+        SDL_SetGPUNextPassTimestamps(Commands, nullptr, 0, 0);
+        if (Frame.PassCount > 0)
+            --Frame.PassCount;
+        SDL_ResetGPUTimestampQueryPool(Commands, TimestampPool_, (TimedSlot_ * MaxTimedPasses + Frame.PassCount) * 2u,
+                                       2u);
+    }
+
+    void GraphicsDeviceSystem::CancelFrameTiming(SDL_GPUCommandBuffer* Commands)
+    {
+        if (Commands && Commands == TimedCommands_)
+        {
+            TimedFrames_[TimedSlot_].PassCount = 0;
+            TimedFrames_[TimedSlot_].DynamicSlot = -1;
+            TimedCommands_ = nullptr;
+            CollectPasses_ = false;
+        }
+        ActiveDynamicSlot_ = -1;
+    }
+
+    bool GraphicsDeviceSystem::SubmitFrame(GpuCommandBuffer& Commands, double CpuMs, bool TrackInFlight)
+    {
+        if (!Commands.Get())
+            return false;
+        const bool IsTimed = Commands.Get() == TimedCommands_;
+        const int DynamicSlot = ActiveDynamicSlot_;
+        ActiveDynamicSlot_ = -1;
+
+        while (TimingCount_ > 0 && TimedFrames_[TimingHead_].Discard &&
+               SDL_QueryGPUFence(GpuDevice_, TimedFrames_[TimingHead_].Fence))
+        {
+            (void)PollFrameGpuTimeMs();
+        }
+
+        const bool NeedsFence = IsTimed || TrackInFlight || DynamicSlot >= 0;
+        if (!NeedsFence)
+            return Commands.Submit();
+
+        if (!IsTimed && TimingCount_ == TimingSlots)
+        {
+            // Wait for the oldest slot so dynamic buffers and pacing rings never lose fence tracking.
+            if (SDL_GPUFence* Oldest = TimedFrames_[TimingHead_].Fence)
+                SDL_WaitForGPUFences(GpuDevice_, true, &Oldest, 1);
+            (void)PollFrameGpuTimeMs();
+        }
+
+        const Uint32 Slot = IsTimed ? TimedSlot_ : (TimingHead_ + TimingCount_) % TimingSlots;
+        if (IsTimed)
+        {
+            TimedCommands_ = nullptr;
+            CollectPasses_ = false;
+        }
+        SDL_GPUFence* Fence = Commands.SubmitAndAcquireFence();
+        if (!Fence)
+            return false;
+        TimedFrames_[Slot].Fence = Fence;
+        TimedFrames_[Slot].CpuWorkMs = CpuMs;
+        TimedFrames_[Slot].DynamicSlot = DynamicSlot;
+        if (!IsTimed)
+        {
+            TimedFrames_[Slot].Discard = true;
+            TimedFrames_[Slot].PassCount = 0;
+            TimedFrames_[Slot].PassOverflow = 0;
+        }
+        ++TimingCount_;
+        return true;
+    }
+
+    bool GraphicsDeviceSystem::SubmitFrame(SDL_GPUCommandBuffer* Commands, double CpuMs, bool TrackInFlight)
+    {
+        if (!Commands)
+            return false;
+        GpuCommandBuffer Wrapper(Commands);
+        const bool Submitted = SubmitFrame(Wrapper, CpuMs, TrackInFlight);
+        if (!Submitted)
+            Wrapper.Abandon();
+        return Submitted;
+    }
+
+    void GraphicsDeviceSystem::WaitForInFlightFrames(Uint32 MaxInFlight)
+    {
+        if (!GpuDevice_ || MaxInFlight == 0)
+            return;
+        while (TimingCount_ > 0 && TimedFrames_[TimingHead_].Discard &&
+               SDL_QueryGPUFence(GpuDevice_, TimedFrames_[TimingHead_].Fence))
+        {
+            (void)PollFrameGpuTimeMs();
+        }
+        if (TimingCount_ >= MaxInFlight)
+        {
+            const Uint32 Slot = (TimingHead_ + TimingCount_ - MaxInFlight) % TimingSlots;
+            if (SDL_GPUFence* Fence = TimedFrames_[Slot].Fence)
+                SDL_WaitForGPUFences(GpuDevice_, true, &Fence, 1);
+            while (TimingCount_ > 0 && TimedFrames_[TimingHead_].Discard &&
+                   SDL_QueryGPUFence(GpuDevice_, TimedFrames_[TimingHead_].Fence))
+            {
+                (void)PollFrameGpuTimeMs();
+            }
+        }
+        if (TimingCount_ == TimingSlots && SDL_QueryGPUFence(GpuDevice_, TimedFrames_[TimingHead_].Fence))
+            (void)PollFrameGpuTimeMs();
+    }
+
+    std::optional<double> GraphicsDeviceSystem::PollFrameGpuTimeMs(double* OutCpuMs)
+    {
+        while (TimingCount_ > 0)
+        {
+            TimedFrame& Frame = TimedFrames_[TimingHead_];
+            if (!Frame.Fence || !SDL_QueryGPUFence(GpuDevice_, Frame.Fence))
+                return std::nullopt;
+            Uint64 StartNs = 0;
+            Uint64 EndNs = 0;
+            const bool Discarded = Frame.Discard;
+            const double Ms =
+                (!Discarded && SDL_GetGPUFenceCommandBufferTimeNS(GpuDevice_, Frame.Fence, &StartNs, &EndNs) &&
+                 EndNs > StartNs)
+                    ? static_cast<double>(EndNs - StartNs) * 1e-6
+                    : 0.0;
+            if (!Discarded)
+                LastPassCount_ = 0;
+            if (!Discarded && TimestampPool_ && Frame.PassCount > 0)
+            {
+                std::array<Uint64, MaxTimedPasses * 2u> Timestamps{};
+                const Uint32 FirstQuery = TimingHead_ * MaxTimedPasses * 2u;
+                const Uint32 QueryCount = Frame.PassCount * 2u;
+                if (SDL_GetGPUTimestampQueryResultsNS(GpuDevice_, TimestampPool_, FirstQuery, QueryCount,
+                                                      Timestamps.data()))
+                {
+                    LastPassCount_ = Frame.PassCount;
+                    for (Uint32 I = 0; I < Frame.PassCount; ++I)
+                    {
+                        LastPassTimings_[I].Name = Frame.PassNames[I];
+                        const Uint64 BeginTs = Timestamps[I * 2u];
+                        const Uint64 EndTs = Timestamps[I * 2u + 1u];
+                        LastPassTimings_[I].DurationMs =
+                            EndTs > BeginTs ? static_cast<double>(EndTs - BeginTs) * 1e-6 : 0.0;
+                    }
+                }
+            }
+            const double Cpu = Frame.CpuWorkMs;
+            SDL_ReleaseGPUFence(GpuDevice_, Frame.Fence);
+            Frame.Fence = nullptr;
+            Frame.DynamicSlot = -1;
+            TimingHead_ = (TimingHead_ + 1) % TimingSlots;
+            --TimingCount_;
+            if (Discarded)
+                continue;
+            if (std::isfinite(Ms) && Ms > 0.0)
+            {
+                if (OutCpuMs)
+                    *OutCpuMs = Cpu;
+                return Ms;
+            }
+            return std::nullopt;
+        }
+        return std::nullopt;
+    }
+
+    std::span<const GpuPassTiming> GraphicsDeviceSystem::LastPassTimings() const
+    {
+        return {LastPassTimings_.data(), LastPassCount_};
+    }
+
+    void GraphicsDeviceSystem::ResetFrameTiming()
+    {
+        for (auto& Frame : TimedFrames_)
+            Frame.Discard = true;
+        LastPassCount_ = 0;
+    }
+
+    void GraphicsDeviceSystem::WaitForDynamicSlot(int Slot)
+    {
+        if (!GpuDevice_ || Slot < 0)
+            return;
+        for (Uint32 Offset = 0; Offset < TimingCount_; ++Offset)
+        {
+            const Uint32 Index = (TimingHead_ + Offset) % TimingSlots;
+            if (TimedFrames_[Index].DynamicSlot == Slot && TimedFrames_[Index].Fence)
+            {
+                SDL_GPUFence* Fence = TimedFrames_[Index].Fence;
+                SDL_WaitForGPUFences(GpuDevice_, true, &Fence, 1);
+                while (TimingCount_ > 0 && SDL_QueryGPUFence(GpuDevice_, TimedFrames_[TimingHead_].Fence))
+                {
+                    // Drain discarded fences without throwing away unpolled benchmark timings unless it's this slot.
+                    if (!TimedFrames_[TimingHead_].Discard && TimingHead_ != Index)
+                        break;
+                    if (TimingHead_ == Index)
+                    {
+                        TimedFrames_[Index].DynamicSlot = -1;
+                        if (TimedFrames_[Index].Discard)
+                            (void)PollFrameGpuTimeMs();
+                        break;
+                    }
+                    (void)PollFrameGpuTimeMs();
+                }
+                return;
+            }
+        }
+    }
+
+    void GraphicsDeviceSystem::ReleaseTimingResources()
+    {
+        if (GpuDevice_)
+        {
+            for (auto& Frame : TimedFrames_)
+            {
+                if (Frame.Fence)
+                    SDL_ReleaseGPUFence(GpuDevice_, Frame.Fence);
+                Frame = {};
+            }
+            if (TimestampPool_)
+            {
+                SDL_ReleaseGPUTimestampQueryPool(GpuDevice_, TimestampPool_);
+                TimestampPool_ = nullptr;
+            }
+        }
+        LastPassCount_ = 0;
+        TimingHead_ = 0;
+        TimingCount_ = 0;
+        TimedSlot_ = 0;
+        CollectPasses_ = false;
+        TimedCommands_ = nullptr;
+        ActiveDynamicSlot_ = -1;
+    }
+
+    void GraphicsDeviceSystem::ReleaseDynamicBuffers()
+    {
+        if (GpuDevice_)
+        {
+            for (Uint32 I = 0; I < TimingSlots; ++I)
+            {
+                if (DynamicBuffers_[I])
+                    SDL_ReleaseGPUBuffer(GpuDevice_, DynamicBuffers_[I]);
+            }
+            if (TextureUploadTransfer_)
+                SDL_ReleaseGPUTransferBuffer(GpuDevice_, TextureUploadTransfer_);
+        }
+        DynamicBuffers_.fill(nullptr);
+        DynamicMapped_.fill(nullptr);
+        DynamicCapacities_.fill(0);
+        NextDynamicSlot_ = 0;
+        ActiveDynamicSlot_ = -1;
+        TextureUploadTransfer_ = nullptr;
+        TextureUploadTransferCapacity_ = 0;
     }
 
     // -----------------------------------------------------------------------
@@ -135,8 +614,34 @@ namespace dbc
         };
     } // namespace
 
+    SDL_GPUTransferBuffer* GraphicsDeviceSystem::EnsureTextureUploadTransfer(Uint32 Bytes)
+    {
+        if (!GpuDevice_ || Bytes == 0)
+            return nullptr;
+        if (TextureUploadTransfer_ && TextureUploadTransferCapacity_ >= Bytes)
+            return TextureUploadTransfer_;
+        const Uint32 OldCapacity = TextureUploadTransferCapacity_;
+        if (TextureUploadTransfer_)
+        {
+            SDL_ReleaseGPUTransferBuffer(GpuDevice_, TextureUploadTransfer_);
+            TextureUploadTransfer_ = nullptr;
+            TextureUploadTransferCapacity_ = 0;
+        }
+        const Uint32 NewCapacity = static_cast<Uint32>(
+            std::min<std::uint64_t>(std::max<std::uint64_t>(Bytes, std::uint64_t{OldCapacity} * 2),
+                                    std::numeric_limits<Uint32>::max()));
+        SDL_GPUTransferBufferCreateInfo TransferInfo{};
+        TransferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+        TransferInfo.size = NewCapacity;
+        TextureUploadTransfer_ = SDL_CreateGPUTransferBuffer(GpuDevice_, &TransferInfo);
+        if (TextureUploadTransfer_)
+            TextureUploadTransferCapacity_ = NewCapacity;
+        return TextureUploadTransfer_;
+    }
+
     [[nodiscard]] bool GraphicsDeviceSystem::UploadRgbaAreas(SDL_GPUTexture* Texture, SDL_Surface* Rgba,
-                                                             std::span<const SDL_Rect> Areas)
+                                                             std::span<const SDL_Rect> Areas, bool GenerateMipmaps,
+                                                             SDL_GPUCommandBuffer* ExternalCmd)
     {
         std::uint64_t ByteCount = 0;
         for (const SDL_Rect& Area : Areas)
@@ -144,20 +649,13 @@ namespace dbc
         if (ByteCount == 0 || ByteCount > std::numeric_limits<Uint32>::max())
             return ByteCount == 0;
 
-        SDL_GPUTransferBufferCreateInfo TransferInfo{};
-        TransferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-        TransferInfo.size = static_cast<Uint32>(ByteCount);
-        TransferInfo.props = 0;
-        SDL_GPUTransferBuffer* Transfer = SDL_CreateGPUTransferBuffer(GpuDevice_, &TransferInfo);
+        SDL_GPUTransferBuffer* Transfer = EnsureTextureUploadTransfer(static_cast<Uint32>(ByteCount));
         if (!Transfer)
             return false;
 
-        Uint8* Dst = static_cast<Uint8*>(SDL_MapGPUTransferBuffer(GpuDevice_, Transfer, false));
+        Uint8* Dst = static_cast<Uint8*>(SDL_MapGPUTransferBuffer(GpuDevice_, Transfer, true));
         if (!Dst)
-        {
-            SDL_ReleaseGPUTransferBuffer(GpuDevice_, Transfer);
             return false;
-        }
         for (const SDL_Rect& Area : Areas)
         {
             const Uint8* Src = static_cast<const Uint8*>(Rgba->pixels) +
@@ -176,18 +674,14 @@ namespace dbc
         }
         SDL_UnmapGPUTransferBuffer(GpuDevice_, Transfer);
 
-        SDL_GPUCommandBuffer* Cmd = SDL_AcquireGPUCommandBuffer(GpuDevice_);
+        SDL_GPUCommandBuffer* Cmd = ExternalCmd ? ExternalCmd : SDL_AcquireGPUCommandBuffer(GpuDevice_);
         if (!Cmd)
-        {
-            SDL_ReleaseGPUTransferBuffer(GpuDevice_, Transfer);
             return false;
-        }
-        GpuCommandBuffer Pending(Cmd);
+        GpuCommandBuffer Owned(ExternalCmd ? nullptr : Cmd);
         SDL_GPUCopyPass* CopyPass = SDL_BeginGPUCopyPass(Cmd);
         if (!CopyPass)
         {
-            Pending.Abandon();
-            SDL_ReleaseGPUTransferBuffer(GpuDevice_, Transfer);
+            Owned.Abandon();
             return false;
         }
         Uint32 Offset = 0;
@@ -205,17 +699,13 @@ namespace dbc
             DstRegion.w = static_cast<Uint32>(Area.w);
             DstRegion.h = static_cast<Uint32>(Area.h);
             DstRegion.d = 1;
-            // Overwritten in place: commands run in submission order, so frames already submitted still read the
-            // old contents, and an update of part of the texture keeps the rest.
             SDL_UploadToGPUTexture(CopyPass, &SrcInfo, &DstRegion, false);
             Offset += static_cast<Uint32>(Area.w) * static_cast<Uint32>(Area.h) * 4;
         }
         SDL_EndGPUCopyPass(CopyPass);
-        if (SurfaceMipLevels(Rgba->w, Rgba->h) > 1)
+        if (GenerateMipmaps && SurfaceMipLevels(Rgba->w, Rgba->h) > 1)
             SDL_GenerateMipmapsForGPUTexture(Cmd, Texture);
-        const bool Submitted = Pending.Submit();
-        SDL_ReleaseGPUTransferBuffer(GpuDevice_, Transfer);
-        return Submitted;
+        return ExternalCmd ? true : Owned.Submit();
     }
 
     [[nodiscard]] SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::CreateTransferPipeline(SDL_GPUTextureFormat Format)
@@ -245,7 +735,179 @@ namespace dbc
         return Pipeline;
     }
 
-    [[nodiscard]] SDL_GPUTexture* GraphicsDeviceSystem::CreateGpuTextureFromSurface(SDL_Surface* Surface)
+    [[nodiscard]] SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::CreateTransferArrayPipeline(
+        SDL_GPUTextureFormat DstFormat, bool Subsampled)
+    {
+        if (!GpuDevice_ || DstFormat == SDL_GPU_TEXTUREFORMAT_INVALID)
+            return nullptr;
+        SDL_GPUShader* Vertex = CreateEngineShader("vr_transfer_array", SDL_GPU_SHADERSTAGE_VERTEX, 0, 0);
+        SDL_GPUShader* Fragment = CreateEngineShader("vr_transfer_array", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1);
+        SDL_GPUGraphicsPipeline* Pipeline = nullptr;
+        if (Vertex && Fragment)
+        {
+            SDL_GPUGraphicsPipelineCreateInfo Info{};
+            Info.vertex_shader = Vertex;
+            Info.fragment_shader = Fragment;
+            Info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+            Info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+            Info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+            Info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+            SDL_GPUColorTargetDescription Color{};
+            Color.format = DstFormat;
+            Info.target_info.color_target_descriptions = &Color;
+            Info.target_info.num_color_targets = 1;
+            SDL_PropertiesID Props = 0;
+            if (Subsampled)
+            {
+                Props = SDL_CreateProperties();
+                if (!Props ||
+                    !SDL_SetNumberProperty(
+                        Props, SDL_PROP_GPU_GRAPHICSPIPELINE_CREATE_FRAGMENT_SUBSAMPLED_SAMPLER_MASK_NUMBER, 1))
+                {
+                    if (Props)
+                        SDL_DestroyProperties(Props);
+                    SDL_ReleaseGPUShader(GpuDevice_, Vertex);
+                    SDL_ReleaseGPUShader(GpuDevice_, Fragment);
+                    return nullptr;
+                }
+                Info.props = Props;
+            }
+            Pipeline = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &Info);
+            if (Props)
+                SDL_DestroyProperties(Props);
+        }
+        if (Vertex)
+            SDL_ReleaseGPUShader(GpuDevice_, Vertex);
+        if (Fragment)
+            SDL_ReleaseGPUShader(GpuDevice_, Fragment);
+        return Pipeline;
+    }
+
+    [[nodiscard]] SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::CreateSpaceWarpPipeline(
+        SpaceWarpShaderKind Kind, SDL_GPUTextureFormat MotionFormat, SDL_GPUTextureFormat DepthFormat, Uint8 ViewMask,
+        bool DoubleSided, bool Clockwise, bool EnableFoveation)
+    {
+        if (!GpuDevice_ || MotionFormat == SDL_GPU_TEXTUREFORMAT_INVALID ||
+            DepthFormat == SDL_GPU_TEXTUREFORMAT_INVALID)
+            return nullptr;
+        const char* VertexStem = "vr_spacewarp";
+        const char* VertexEntry = "VSMain";
+        if (Kind == SpaceWarpShaderKind::Mesh)
+        {
+            VertexStem = "vr_spacewarp_mesh";
+            VertexEntry = "VSMesh";
+        }
+        else if (Kind == SpaceWarpShaderKind::Sky)
+        {
+            VertexStem = "vr_spacewarp_sky";
+            VertexEntry = "VSSky";
+        }
+        SDL_GPUShader* Vertex = CreateEngineShader(VertexStem, SDL_GPU_SHADERSTAGE_VERTEX, 0, 1, VertexEntry);
+        SDL_GPUShader* Fragment = CreateEngineShader("vr_spacewarp", SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0);
+        SDL_GPUGraphicsPipeline* Pipeline = nullptr;
+        if (Vertex && Fragment)
+        {
+            SDL_GPUGraphicsPipelineCreateInfo Info{};
+            Info.vertex_shader = Vertex;
+            Info.fragment_shader = Fragment;
+            Info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+            Info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+            Info.rasterizer_state.cull_mode =
+                (Kind == SpaceWarpShaderKind::Sky || DoubleSided) ? SDL_GPU_CULLMODE_NONE : SDL_GPU_CULLMODE_BACK;
+            Info.rasterizer_state.front_face =
+                Clockwise ? SDL_GPU_FRONTFACE_CLOCKWISE : SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+            Info.rasterizer_state.enable_depth_clip = true;
+            Info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+            Info.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
+            Info.depth_stencil_state.enable_depth_test = true;
+            Info.depth_stencil_state.enable_depth_write = Kind != SpaceWarpShaderKind::Sky;
+
+            SDL_GPUVertexBufferDescription Buffers[2]{};
+            SDL_GPUVertexAttribute Attributes[7]{};
+            if (Kind == SpaceWarpShaderKind::Cpu)
+            {
+                Buffers[0].slot = 0;
+                Buffers[0].pitch = sizeof(float) * 6;
+                Buffers[0].input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+                Attributes[0] = {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0};
+                Attributes[1] = {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, sizeof(float) * 3};
+                Info.vertex_input_state.vertex_buffer_descriptions = Buffers;
+                Info.vertex_input_state.num_vertex_buffers = 1;
+                Info.vertex_input_state.vertex_attributes = Attributes;
+                Info.vertex_input_state.num_vertex_attributes = 2;
+            }
+            else if (Kind == SpaceWarpShaderKind::Terrain)
+            {
+                Buffers[0].slot = 0;
+                Buffers[0].pitch = sizeof(TerrainVertex);
+                Buffers[0].input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+                Attributes[0] = {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(TerrainVertex, Position)};
+                Attributes[1] = {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(TerrainVertex, Position)};
+                Info.vertex_input_state.vertex_buffer_descriptions = Buffers;
+                Info.vertex_input_state.num_vertex_buffers = 1;
+                Info.vertex_input_state.vertex_attributes = Attributes;
+                Info.vertex_input_state.num_vertex_attributes = 2;
+            }
+            else if (Kind == SpaceWarpShaderKind::Mesh)
+            {
+                Buffers[0].slot = 0;
+                Buffers[0].pitch = sizeof(GpuMeshVertex);
+                Buffers[0].input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+                Buffers[1].slot = 1;
+                Buffers[1].pitch = 96; // GpuWarpMeshInstance: 6 float4 rows
+                Buffers[1].input_rate = SDL_GPU_VERTEXINPUTRATE_INSTANCE;
+                Attributes[0] = {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(GpuMeshVertex, Position)};
+                for (Uint32 Row = 0; Row < 6; ++Row)
+                    Attributes[1 + Row] = {1 + Row, 1, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, Row * 16u};
+                Info.vertex_input_state.vertex_buffer_descriptions = Buffers;
+                Info.vertex_input_state.num_vertex_buffers = 2;
+                Info.vertex_input_state.vertex_attributes = Attributes;
+                Info.vertex_input_state.num_vertex_attributes = 7;
+            }
+
+            SDL_GPUColorTargetDescription Color{};
+            Color.format = MotionFormat;
+            Info.target_info.color_target_descriptions = &Color;
+            Info.target_info.num_color_targets = 1;
+            Info.target_info.has_depth_stencil_target = true;
+            Info.target_info.depth_stencil_format = DepthFormat;
+            Info.target_info.view_mask = ViewMask;
+            Info.target_info.enable_foveation = EnableFoveation;
+            Pipeline = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &Info);
+        }
+        if (Vertex)
+            SDL_ReleaseGPUShader(GpuDevice_, Vertex);
+        if (Fragment)
+            SDL_ReleaseGPUShader(GpuDevice_, Fragment);
+        return Pipeline;
+    }
+
+    [[nodiscard]] SDL_GPUTexture* GraphicsDeviceSystem::CreateDepthStencilTexture(Uint32 Width, Uint32 Height,
+                                                                                  SDL_GPUTextureFormat Format,
+                                                                                  Uint32 Layers,
+                                                                                  SDL_GPUSampleCount Samples,
+                                                                                  bool Transient, bool Subsampled)
+    {
+        if (!GpuDevice_ || Format == SDL_GPU_TEXTUREFORMAT_INVALID || Width == 0 || Height == 0 || Layers == 0)
+            return nullptr;
+        SDL_GPUTextureCreateInfo Info{};
+        Info.type = Layers > 1 ? SDL_GPU_TEXTURETYPE_2D_ARRAY : SDL_GPU_TEXTURETYPE_2D;
+        Info.format = Format;
+        Info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+        if (Transient && Capabilities_.TransientTextures)
+            Info.usage |= SDL_GPU_TEXTUREUSAGE_TRANSIENT;
+        if (Subsampled)
+            Info.usage |= SDL_GPU_TEXTUREUSAGE_SUBSAMPLED;
+        Info.width = Width;
+        Info.height = Height;
+        Info.layer_count_or_depth = Layers;
+        Info.num_levels = 1;
+        Info.sample_count = Samples;
+        return SDL_CreateGPUTexture(GpuDevice_, &Info);
+    }
+
+    [[nodiscard]] SDL_GPUTexture* GraphicsDeviceSystem::CreateGpuTextureFromSurface(SDL_Surface* Surface,
+                                                                                    bool GenerateMipmaps)
     {
         if (!GpuDevice_ || !Surface)
         {
@@ -266,8 +928,7 @@ namespace dbc
         SDL_GPUTextureCreateInfo TextureInfo{};
         TextureInfo.type = SDL_GPU_TEXTURETYPE_2D;
         TextureInfo.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB;
-        // SDL generates mipmaps with blits, which require COLOR_TARGET usage.
-        const Uint32 Levels = SurfaceMipLevels(Rgba.Value->w, Rgba.Value->h);
+        const Uint32 Levels = GenerateMipmaps ? SurfaceMipLevels(Rgba.Value->w, Rgba.Value->h) : 1u;
         TextureInfo.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | (Levels > 1 ? SDL_GPU_TEXTUREUSAGE_COLOR_TARGET : 0);
         TextureInfo.width = static_cast<Uint32>(Rgba.Value->w);
         TextureInfo.height = static_cast<Uint32>(Rgba.Value->h);
@@ -279,7 +940,7 @@ namespace dbc
         if (!GpuTexture)
             return nullptr;
         const SDL_Rect Whole{0, 0, Rgba.Value->w, Rgba.Value->h};
-        if (!UploadRgbaAreas(GpuTexture, Rgba.Value, std::span<const SDL_Rect>(&Whole, 1)))
+        if (!UploadRgbaAreas(GpuTexture, Rgba.Value, std::span<const SDL_Rect>(&Whole, 1), GenerateMipmaps))
         {
             SDL_ReleaseGPUTexture(GpuDevice_, GpuTexture);
             return nullptr;
@@ -288,12 +949,14 @@ namespace dbc
     }
 
     [[nodiscard]] bool GraphicsDeviceSystem::UpdateGpuTextureFromSurface(SDL_GPUTexture* Texture, SDL_Surface* Surface,
-                                                                         std::span<const SDL_Rect> Areas)
+                                                                         std::span<const SDL_Rect> Areas,
+                                                                         bool GenerateMipmaps,
+                                                                         SDL_GPUCommandBuffer* ExternalCmd)
     {
         if (!GpuDevice_ || !Texture || !Surface)
             return false;
         const RgbaSurface Rgba(Surface);
-        return Rgba.Value && UploadRgbaAreas(Texture, Rgba.Value, Areas);
+        return Rgba.Value && UploadRgbaAreas(Texture, Rgba.Value, Areas, GenerateMipmaps, ExternalCmd);
     }
 
     [[nodiscard]] SDL_GPUTexture* GraphicsDeviceSystem::CreateGpuCubeTextureFromSurfaces(
@@ -450,7 +1113,7 @@ namespace dbc
 
     [[nodiscard]] bool GraphicsDeviceSystem::CreateGpuWhiteTexture()
     {
-        if (!Renderer_)
+        if (!GpuDevice_)
         {
             return false;
         }
@@ -461,16 +1124,10 @@ namespace dbc
         }
         const Uint32 White = SDL_MapSurfaceRGBA(Surface, 255, 255, 255, 255);
         SDL_FillSurfaceRect(Surface, nullptr, White);
-        WhiteTexture_ = SDL_CreateTextureFromSurface(Renderer_, Surface);
-        WhiteGpuTexture_ = CreateGpuTextureFromSurface(Surface);
+        WhiteGpuTexture_ = CreateGpuTextureFromSurface(Surface, false);
         const std::array<SDL_Surface*, 6> CubeFaces{Surface, Surface, Surface, Surface, Surface, Surface};
         WhiteCubeGpuTexture_ = CreateGpuCubeTextureFromSurfaces(CubeFaces);
         SDL_DestroySurface(Surface);
-        if (!WhiteTexture_)
-        {
-            return false;
-        }
-        SDL_SetTextureBlendMode(WhiteTexture_, SDL_BLENDMODE_BLEND);
         return WhiteGpuTexture_ != nullptr && WhiteCubeGpuTexture_ != nullptr;
     }
 
@@ -842,14 +1499,16 @@ namespace dbc
             }
             else
             {
-                std::vector<Uint8> Data = Technique.Vertex.UniformData;
+                EffectUniformScratch_.assign(Technique.Vertex.UniformData.begin(), Technique.Vertex.UniformData.end());
                 for (const EffectParameter& Parameter : Technique.Vertex.Parameters)
                 {
                     if (Parameter.Automatic && !Parameter.Manual && Parameter.Size >= sizeof(VertexUniforms) &&
-                        Parameter.Offset <= Data.size() - sizeof(VertexUniforms))
-                        std::memcpy(Data.data() + Parameter.Offset, &VertexUniforms, sizeof(VertexUniforms));
+                        Parameter.Offset <= EffectUniformScratch_.size() - sizeof(VertexUniforms))
+                        std::memcpy(EffectUniformScratch_.data() + Parameter.Offset, &VertexUniforms,
+                                    sizeof(VertexUniforms));
                 }
-                SDL_PushGPUVertexUniformData(CommandBuffer, 0, Data.data(), static_cast<Uint32>(Data.size()));
+                SDL_PushGPUVertexUniformData(CommandBuffer, 0, EffectUniformScratch_.data(),
+                                             static_cast<Uint32>(EffectUniformScratch_.size()));
             }
         }
         if (Technique.Fragment.UniformBufferCount != 0)
@@ -1175,28 +1834,388 @@ namespace dbc
         return true;
     }
 
+    [[nodiscard]] SDL_GPUShader* GraphicsDeviceSystem::EngineShader(ShaderSlot Slot)
+    {
+        const std::size_t Index = static_cast<std::size_t>(Slot);
+        if (EngineShaders_[Index])
+            return EngineShaders_[Index];
+
+        SDL_GPUShader* Shader = nullptr;
+        switch (Slot)
+        {
+            case ShaderSlot::VsTri:
+                Shader = CreateEngineShader("dbclassic_tri", SDL_GPU_SHADERSTAGE_VERTEX, 0, 2, "VSMain");
+                break;
+            case ShaderSlot::VsMesh:
+                Shader = CreateEngineShader("dbclassic_mesh", SDL_GPU_SHADERSTAGE_VERTEX, 0, 2, "VSMesh");
+                break;
+            case ShaderSlot::VsMeshSimple:
+                Shader = CreateEngineShader("dbclassic_mesh_simple", SDL_GPU_SHADERSTAGE_VERTEX, 0, 2, "VSMeshSimple");
+                break;
+            case ShaderSlot::VsShadow:
+                Shader = CreateEngineShader("shadow_volume", SDL_GPU_SHADERSTAGE_VERTEX, 0, 2, "VSMain");
+                break;
+            case ShaderSlot::FsFull:
+                Shader = CreateEngineShader("dbclassic_tri", SDL_GPU_SHADERSTAGE_FRAGMENT, 9, 3, "PSMain");
+                break;
+            case ShaderSlot::FsOpaque:
+                Shader =
+                    CreateEngineShader("dbclassic_tri_opaque", SDL_GPU_SHADERSTAGE_FRAGMENT, 9, 3, "PSMainOpaque");
+                break;
+            case ShaderSlot::FsSimple:
+                Shader =
+                    CreateEngineShader("dbclassic_tri_simple", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1, "PSMainSimple");
+                break;
+            case ShaderSlot::FsSimpleOpaque:
+                Shader = CreateEngineShader("dbclassic_tri_simple_opaque", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1,
+                                            "PSMainSimpleOpaque");
+                break;
+            case ShaderSlot::FsShadow:
+                Shader = CreateEngineShader("shadow_volume", SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, "PSMain");
+                break;
+            case ShaderSlot::VsTriMultiview:
+                Shader = CreateEngineShader("dbclassic_tri_multiview", SDL_GPU_SHADERSTAGE_VERTEX, 0, 2, "VSMain");
+                break;
+            case ShaderSlot::VsMeshMultiview:
+                Shader = CreateEngineShader("dbclassic_mesh_multiview", SDL_GPU_SHADERSTAGE_VERTEX, 0, 2, "VSMesh");
+                break;
+            case ShaderSlot::VsMeshSimpleMultiview:
+                Shader = CreateEngineShader("dbclassic_mesh_simple_multiview", SDL_GPU_SHADERSTAGE_VERTEX, 0, 2,
+                                            "VSMeshSimple");
+                break;
+            case ShaderSlot::VsShadowMultiview:
+                Shader = CreateEngineShader("shadow_volume_multiview", SDL_GPU_SHADERSTAGE_VERTEX, 0, 2, "VSMain");
+                break;
+            case ShaderSlot::FsFullMultiview:
+                Shader = CreateEngineShader("dbclassic_tri_multiview", SDL_GPU_SHADERSTAGE_FRAGMENT, 9, 3, "PSMain");
+                break;
+            case ShaderSlot::FsOpaqueMultiview:
+                Shader = CreateEngineShader("dbclassic_tri_opaque_multiview", SDL_GPU_SHADERSTAGE_FRAGMENT, 9, 3,
+                                            "PSMainOpaque");
+                break;
+            case ShaderSlot::FsSimpleMultiview:
+                Shader = CreateEngineShader("dbclassic_tri_simple_multiview", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1,
+                                            "PSMainSimple");
+                break;
+            case ShaderSlot::FsSimpleOpaqueMultiview:
+                Shader = CreateEngineShader("dbclassic_tri_simple_opaque_multiview", SDL_GPU_SHADERSTAGE_FRAGMENT, 1, 1,
+                                            "PSMainSimpleOpaque");
+                break;
+            case ShaderSlot::FsShadowMultiview:
+                Shader = CreateEngineShader("shadow_volume_multiview", SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0, "PSMain");
+                break;
+            case ShaderSlot::Count:
+                break;
+        }
+        EngineShaders_[Index] = Shader;
+        return Shader;
+    }
+
+    [[nodiscard]] SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::GetPipeline(const PipelineKey& RawKey)
+    {
+        if (!GpuDevice_)
+            return nullptr;
+        PipelineKey Key = RawKey;
+        if (Key.ColorFormat == SDL_GPU_TEXTUREFORMAT_INVALID)
+            Key.ColorFormat = GpuColorFormat_;
+        if (Key.DepthFormat == SDL_GPU_TEXTUREFORMAT_INVALID)
+            Key.DepthFormat = GpuDepthFormat_;
+        if (Key.ColorFormat == SDL_GPU_TEXTUREFORMAT_INVALID || Key.DepthFormat == SDL_GPU_TEXTUREFORMAT_INVALID)
+            return nullptr;
+        if (Key.Stencil != PipelineStencilMode::None && !GpuStencilSupported_)
+            return nullptr;
+
+        if (const auto It = Pipelines_.find(Key); It != Pipelines_.end())
+            return It->second;
+
+        const bool Multiview = Key.ViewMask != 0;
+        ShaderSlot VertexSlot = Multiview ? ShaderSlot::VsTriMultiview : ShaderSlot::VsTri;
+        ShaderSlot FragmentSlot = Multiview ? ShaderSlot::FsFullMultiview : ShaderSlot::FsFull;
+        bool IsMesh = false;
+        bool IsTerrain = false;
+        bool IsShadowVolume = false;
+        bool ShadowNearCap = false;
+        switch (Key.Shader)
+        {
+            case PipelineShader::TriFull:
+            case PipelineShader::ShadowDepth:
+                break;
+            case PipelineShader::TriOpaque:
+                FragmentSlot = Multiview ? ShaderSlot::FsOpaqueMultiview : ShaderSlot::FsOpaque;
+                break;
+            case PipelineShader::TriSimple:
+                FragmentSlot = Multiview ? ShaderSlot::FsSimpleMultiview : ShaderSlot::FsSimple;
+                break;
+            case PipelineShader::TriSimpleOpaque:
+                FragmentSlot = Multiview ? ShaderSlot::FsSimpleOpaqueMultiview : ShaderSlot::FsSimpleOpaque;
+                break;
+            case PipelineShader::MeshFull:
+                IsMesh = true;
+                VertexSlot = Multiview ? ShaderSlot::VsMeshMultiview : ShaderSlot::VsMesh;
+                break;
+            case PipelineShader::MeshOpaque:
+                IsMesh = true;
+                VertexSlot = Multiview ? ShaderSlot::VsMeshMultiview : ShaderSlot::VsMesh;
+                FragmentSlot = Multiview ? ShaderSlot::FsOpaqueMultiview : ShaderSlot::FsOpaque;
+                break;
+            case PipelineShader::MeshSimple:
+                IsMesh = true;
+                VertexSlot = Multiview ? ShaderSlot::VsMeshSimpleMultiview : ShaderSlot::VsMeshSimple;
+                FragmentSlot = Multiview ? ShaderSlot::FsSimpleMultiview : ShaderSlot::FsSimple;
+                break;
+            case PipelineShader::MeshSimpleOpaque:
+                IsMesh = true;
+                VertexSlot = Multiview ? ShaderSlot::VsMeshSimpleMultiview : ShaderSlot::VsMeshSimple;
+                FragmentSlot = Multiview ? ShaderSlot::FsSimpleOpaqueMultiview : ShaderSlot::FsSimpleOpaque;
+                break;
+            case PipelineShader::TerrainFull:
+            case PipelineShader::TerrainDepth:
+                IsTerrain = true;
+                break;
+            case PipelineShader::TerrainOpaque:
+                IsTerrain = true;
+                FragmentSlot = Multiview ? ShaderSlot::FsOpaqueMultiview : ShaderSlot::FsOpaque;
+                break;
+            case PipelineShader::TerrainSimpleOpaque:
+                IsTerrain = true;
+                FragmentSlot = Multiview ? ShaderSlot::FsSimpleOpaqueMultiview : ShaderSlot::FsSimpleOpaque;
+                break;
+            case PipelineShader::ShadowNearCap:
+                IsShadowVolume = true;
+                ShadowNearCap = true;
+                VertexSlot = Multiview ? ShaderSlot::VsShadowMultiview : ShaderSlot::VsShadow;
+                FragmentSlot = Multiview ? ShaderSlot::FsShadowMultiview : ShaderSlot::FsShadow;
+                break;
+            case PipelineShader::ShadowVolume:
+                IsShadowVolume = true;
+                VertexSlot = Multiview ? ShaderSlot::VsShadowMultiview : ShaderSlot::VsShadow;
+                FragmentSlot = Multiview ? ShaderSlot::FsShadowMultiview : ShaderSlot::FsShadow;
+                break;
+        }
+
+        SDL_GPUShader* VertexShader = EngineShader(VertexSlot);
+        SDL_GPUShader* FragmentShader = EngineShader(FragmentSlot);
+        if (!VertexShader || !FragmentShader)
+            return nullptr;
+
+        SDL_GPUColorTargetDescription ColorTarget{};
+        ColorTarget.format = Key.ColorFormat;
+        ColorTarget.blend_state.enable_color_write_mask = true;
+        ColorTarget.blend_state.color_write_mask = 0xF;
+        ColorTarget.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+        ColorTarget.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+        ColorTarget.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+        ColorTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        ColorTarget.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+        ColorTarget.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        switch (Key.Blend)
+        {
+            case PipelineBlend::Opaque:
+                ColorTarget.blend_state.enable_blend = false;
+                break;
+            case PipelineBlend::Alpha:
+                ColorTarget.blend_state.enable_blend = true;
+                break;
+            case PipelineBlend::Additive:
+                ColorTarget.blend_state.enable_blend = true;
+                ColorTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+                ColorTarget.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+                break;
+            case PipelineBlend::Ghost0:
+                ColorTarget.blend_state.enable_blend = true;
+                ColorTarget.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+                ColorTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR;
+                ColorTarget.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+                ColorTarget.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR;
+                break;
+            case PipelineBlend::Ghost1:
+                ColorTarget.blend_state.enable_blend = true;
+                ColorTarget.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_DST_COLOR;
+                ColorTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_COLOR;
+                ColorTarget.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_DST_COLOR;
+                ColorTarget.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_SRC_COLOR;
+                break;
+            case PipelineBlend::Ghost2:
+                ColorTarget.blend_state.enable_blend = true;
+                ColorTarget.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_COLOR;
+                ColorTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+                ColorTarget.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_SRC_COLOR;
+                ColorTarget.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+                break;
+            case PipelineBlend::Ghost3:
+                ColorTarget.blend_state.enable_blend = true;
+                ColorTarget.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+                ColorTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+                ColorTarget.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+                ColorTarget.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+                break;
+            case PipelineBlend::Ghost4:
+                ColorTarget.blend_state.enable_blend = true;
+                ColorTarget.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_COLOR;
+                ColorTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_DST_COLOR;
+                ColorTarget.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_SRC_COLOR;
+                ColorTarget.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_DST_COLOR;
+                break;
+            case PipelineBlend::ColorWriteOff:
+                ColorTarget.blend_state.enable_blend = false;
+                ColorTarget.blend_state.color_write_mask = 0;
+                break;
+        }
+
+        SDL_GPUVertexBufferDescription Buffers[2]{};
+        SDL_GPUVertexAttribute Attributes[15]{};
+        Uint32 BufferCount = 1;
+        Uint32 AttributeCount = 15;
+        if (IsShadowVolume)
+        {
+            Buffers[0] = {0, sizeof(float) * 3, SDL_GPU_VERTEXINPUTRATE_VERTEX, 0};
+            Attributes[0] = {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, 0};
+            AttributeCount = 1;
+        }
+        else if (IsMesh)
+        {
+            BufferCount = 2;
+            Buffers[0] = {0, sizeof(GpuMeshVertex), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0};
+            Buffers[1] = {1, sizeof(GpuMeshInstance), SDL_GPU_VERTEXINPUTRATE_INSTANCE, 0};
+            const Uint32 VertexOffsets[4]{offsetof(GpuMeshVertex, Position), offsetof(GpuMeshVertex, Normal),
+                                          offsetof(GpuMeshVertex, Color), offsetof(GpuMeshVertex, Uv)};
+            const SDL_GPUVertexElementFormat VertexFormats[4]{
+                SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
+                SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2};
+            for (Uint32 Location = 0; Location < 15; ++Location)
+            {
+                Attributes[Location].location = Location;
+                Attributes[Location].buffer_slot = Location < 4 ? 0 : 1;
+                Attributes[Location].format =
+                    Location < 4 ? VertexFormats[Location] : SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
+                Attributes[Location].offset =
+                    Location < 4 ? VertexOffsets[Location] : (Location - 4) * static_cast<Uint32>(sizeof(float) * 4);
+            }
+        }
+        else
+        {
+            Attributes[0] = {0, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(GpuVertex, X)};
+            Attributes[1] = {1, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(GpuVertex, Nx)};
+            Attributes[2] = {2, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(GpuVertex, R)};
+            Attributes[3] = {3, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offsetof(GpuVertex, U)};
+            Attributes[4] = {4, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(GpuVertex, BoxTrR)};
+            Attributes[5] = {5, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(GpuVertex, BoxBrR)};
+            Attributes[6] = {6, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(GpuVertex, BoxBlR)};
+            for (Uint32 Stage = 0; Stage < 7; ++Stage)
+            {
+                Attributes[7 + Stage] = {
+                    7 + Stage, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
+                    static_cast<Uint32>(offsetof(GpuVertex, AuxiliaryUvs) + Stage * sizeof(float) * 2)};
+            }
+            Attributes[14] = {14, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(GpuVertex, CubeDirection)};
+            if (IsTerrain)
+            {
+                BufferCount = 2;
+                Buffers[0] = {0, sizeof(TerrainVertex), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0};
+                Buffers[1] = {1, sizeof(GpuVertex), SDL_GPU_VERTEXINPUTRATE_INSTANCE, 0};
+                for (SDL_GPUVertexAttribute& Attribute : Attributes)
+                    Attribute.buffer_slot = 1;
+                Attributes[0].buffer_slot = 0;
+                Attributes[0].offset = offsetof(TerrainVertex, Position);
+                Attributes[1].buffer_slot = 0;
+                Attributes[1].offset = offsetof(TerrainVertex, Normal);
+                Attributes[3].buffer_slot = 0;
+                Attributes[3].offset = offsetof(TerrainVertex, Uv);
+            }
+            else
+            {
+                Buffers[0] = {0, sizeof(GpuVertex), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0};
+            }
+        }
+
+        SDL_GPUGraphicsPipelineCreateInfo Info{};
+        Info.vertex_shader = VertexShader;
+        Info.fragment_shader = FragmentShader;
+        Info.vertex_input_state.vertex_buffer_descriptions = Buffers;
+        Info.vertex_input_state.num_vertex_buffers = BufferCount;
+        Info.vertex_input_state.vertex_attributes = Attributes;
+        Info.vertex_input_state.num_vertex_attributes = AttributeCount;
+        Info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+        Info.rasterizer_state.fill_mode = Key.Wireframe ? SDL_GPU_FILLMODE_LINE : SDL_GPU_FILLMODE_FILL;
+        Info.rasterizer_state.cull_mode = Key.CullBack ? SDL_GPU_CULLMODE_BACK : SDL_GPU_CULLMODE_NONE;
+        Info.rasterizer_state.front_face =
+            Key.ClockwiseFront ? SDL_GPU_FRONTFACE_CLOCKWISE : SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+        Info.rasterizer_state.enable_depth_clip = Key.DepthClip;
+        if (ShadowNearCap)
+        {
+            Info.rasterizer_state.enable_depth_bias = true;
+            Info.rasterizer_state.depth_bias_constant_factor = 16.0f;
+        }
+        Info.multisample_state.sample_count = Key.SampleCount;
+        Info.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
+        Info.depth_stencil_state.enable_depth_test = Key.DepthTest;
+        Info.depth_stencil_state.enable_depth_write = Key.DepthWrite;
+        switch (Key.Stencil)
+        {
+            case PipelineStencilMode::None:
+                Info.depth_stencil_state.enable_stencil_test = false;
+                break;
+            case PipelineStencilMode::ReflectionWrite:
+                Info.depth_stencil_state.enable_stencil_test = true;
+                Info.depth_stencil_state.compare_mask = 0xFF;
+                Info.depth_stencil_state.write_mask = 0xFF;
+                Info.depth_stencil_state.front_stencil_state = {SDL_GPU_STENCILOP_KEEP, SDL_GPU_STENCILOP_REPLACE,
+                                                                SDL_GPU_STENCILOP_KEEP, SDL_GPU_COMPAREOP_ALWAYS};
+                Info.depth_stencil_state.back_stencil_state = Info.depth_stencil_state.front_stencil_state;
+                break;
+            case PipelineStencilMode::ReflectionTest:
+                Info.depth_stencil_state.enable_stencil_test = true;
+                Info.depth_stencil_state.compare_mask = 0xFF;
+                Info.depth_stencil_state.write_mask = 0;
+                Info.depth_stencil_state.front_stencil_state = {SDL_GPU_STENCILOP_KEEP, SDL_GPU_STENCILOP_KEEP,
+                                                                SDL_GPU_STENCILOP_KEEP, SDL_GPU_COMPAREOP_EQUAL};
+                Info.depth_stencil_state.back_stencil_state = Info.depth_stencil_state.front_stencil_state;
+                break;
+            case PipelineStencilMode::ShadowVolumeCount:
+                Info.depth_stencil_state.enable_stencil_test = true;
+                Info.depth_stencil_state.compare_mask = 0xFF;
+                Info.depth_stencil_state.write_mask = 0xFF;
+                Info.depth_stencil_state.front_stencil_state = {SDL_GPU_STENCILOP_KEEP, SDL_GPU_STENCILOP_KEEP,
+                                                                SDL_GPU_STENCILOP_INCREMENT_AND_WRAP,
+                                                                SDL_GPU_COMPAREOP_ALWAYS};
+                Info.depth_stencil_state.back_stencil_state = {SDL_GPU_STENCILOP_KEEP, SDL_GPU_STENCILOP_KEEP,
+                                                               SDL_GPU_STENCILOP_DECREMENT_AND_WRAP,
+                                                               SDL_GPU_COMPAREOP_ALWAYS};
+                break;
+            case PipelineStencilMode::ShadowOverlayTest:
+                Info.depth_stencil_state.enable_stencil_test = true;
+                Info.depth_stencil_state.compare_mask = 0xFF;
+                Info.depth_stencil_state.write_mask = 0;
+                Info.depth_stencil_state.front_stencil_state = {SDL_GPU_STENCILOP_KEEP, SDL_GPU_STENCILOP_KEEP,
+                                                                SDL_GPU_STENCILOP_KEEP,
+                                                                SDL_GPU_COMPAREOP_LESS_OR_EQUAL};
+                Info.depth_stencil_state.back_stencil_state = Info.depth_stencil_state.front_stencil_state;
+                break;
+        }
+        Info.target_info.num_color_targets = 1;
+        Info.target_info.color_target_descriptions = &ColorTarget;
+        Info.target_info.depth_stencil_format = Key.DepthFormat;
+        Info.target_info.has_depth_stencil_target = true;
+        Info.target_info.view_mask = Key.ViewMask;
+        Info.target_info.enable_foveation = Key.EnableFoveation;
+
+        SDL_GPUGraphicsPipeline* Pipeline = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &Info);
+        if (!Pipeline)
+        {
+            DBC_LOG_ERROR("SDL_CreateGPUGraphicsPipeline failed: {}", SDL_GetError());
+            return nullptr;
+        }
+        Pipelines_.emplace(Key, Pipeline);
+        return Pipeline;
+    }
+
     [[nodiscard]] bool GraphicsDeviceSystem::CreateGpuPipeline()
     {
         if (!GpuDevice_ || !Kernel_.Core().Window())
         {
             return false;
         }
-
-        SDL_GPUShader* VertexShader = CreateEngineShader("dbclassic_tri", SDL_GPU_SHADERSTAGE_VERTEX, 0, 2);
-        SDL_GPUShader* FragmentShader = CreateEngineShader("dbclassic_tri", SDL_GPU_SHADERSTAGE_FRAGMENT, 9, 3);
-
-        if (!VertexShader || !FragmentShader)
-        {
-            if (VertexShader)
-            {
-                SDL_ReleaseGPUShader(GpuDevice_, VertexShader);
-            }
-            if (FragmentShader)
-            {
-                SDL_ReleaseGPUShader(GpuDevice_, FragmentShader);
-            }
-            return false;
-        }
+        QueryCapabilities();
 
         const SDL_GPUTextureUsageFlags DepthUsage =
             static_cast<SDL_GPUTextureUsageFlags>(SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET);
@@ -1234,420 +2253,33 @@ namespace dbc
         if (GpuDepthFormat_ == SDL_GPU_TEXTUREFORMAT_INVALID)
         {
             DBC_LOG_ERROR("No compatible GPU depth format found for this device.");
-            SDL_ReleaseGPUShader(GpuDevice_, VertexShader);
-            SDL_ReleaseGPUShader(GpuDevice_, FragmentShader);
             return false;
         }
 
-        SDL_GPUColorTargetDescription ColorTarget{};
         GpuColorFormat_ = SDL_GetGPUSwapchainTextureFormat(GpuDevice_, Kernel_.Core().Window());
-        ColorTarget.format = GpuColorFormat_;
-        ColorTarget.blend_state.enable_blend = false;
-        ColorTarget.blend_state.enable_color_write_mask = true;
-        ColorTarget.blend_state.color_write_mask = 0xF;
-        ColorTarget.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
-        ColorTarget.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
-        ColorTarget.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
-        ColorTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
-        ColorTarget.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
-        ColorTarget.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
 
-        SDL_GPUVertexBufferDescription VertexBuffer{};
-        VertexBuffer.slot = 0;
-        VertexBuffer.pitch = sizeof(GpuVertex);
-        VertexBuffer.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
-        VertexBuffer.instance_step_rate = 0;
-
-        SDL_GPUVertexAttribute Attributes[15]{};
-        Attributes[0].location = 0;
-        Attributes[0].buffer_slot = 0;
-        Attributes[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
-        Attributes[0].offset = offsetof(GpuVertex, X);
-        Attributes[1].location = 1;
-        Attributes[1].buffer_slot = 0;
-        Attributes[1].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
-        Attributes[1].offset = offsetof(GpuVertex, Nx);
-        Attributes[2].location = 2;
-        Attributes[2].buffer_slot = 0;
-        Attributes[2].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
-        Attributes[2].offset = offsetof(GpuVertex, R);
-        Attributes[3].location = 3;
-        Attributes[3].buffer_slot = 0;
-        Attributes[3].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
-        Attributes[3].offset = offsetof(GpuVertex, U);
-        Attributes[4].location = 4;
-        Attributes[4].buffer_slot = 0;
-        Attributes[4].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
-        Attributes[4].offset = offsetof(GpuVertex, BoxTrR);
-        Attributes[5].location = 5;
-        Attributes[5].buffer_slot = 0;
-        Attributes[5].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
-        Attributes[5].offset = offsetof(GpuVertex, BoxBrR);
-        Attributes[6].location = 6;
-        Attributes[6].buffer_slot = 0;
-        Attributes[6].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
-        Attributes[6].offset = offsetof(GpuVertex, BoxBlR);
-        for (Uint32 Stage = 0; Stage < 7; ++Stage)
-        {
-            Attributes[7 + Stage].location = 7 + Stage;
-            Attributes[7 + Stage].buffer_slot = 0;
-            Attributes[7 + Stage].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
-            Attributes[7 + Stage].offset =
-                static_cast<Uint32>(offsetof(GpuVertex, AuxiliaryUvs) + Stage * sizeof(float) * 2);
-        }
-        Attributes[14].location = 14;
-        Attributes[14].buffer_slot = 0;
-        Attributes[14].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
-        Attributes[14].offset = offsetof(GpuVertex, CubeDirection);
-
-        SDL_GPUGraphicsPipelineCreateInfo PipelineInfo{};
-        PipelineInfo.vertex_shader = VertexShader;
-        PipelineInfo.fragment_shader = FragmentShader;
-        PipelineInfo.vertex_input_state.vertex_buffer_descriptions = &VertexBuffer;
-        PipelineInfo.vertex_input_state.num_vertex_buffers = 1;
-        PipelineInfo.vertex_input_state.vertex_attributes = Attributes;
-        PipelineInfo.vertex_input_state.num_vertex_attributes = 15;
-        PipelineInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-        PipelineInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-        PipelineInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-        PipelineInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
-        PipelineInfo.rasterizer_state.enable_depth_clip = true;
-        PipelineInfo.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-        PipelineInfo.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
-        PipelineInfo.depth_stencil_state.enable_depth_test = true;
-        PipelineInfo.depth_stencil_state.enable_depth_write = true;
-        PipelineInfo.depth_stencil_state.enable_stencil_test = false;
-        PipelineInfo.target_info.num_color_targets = 1;
-        PipelineInfo.target_info.color_target_descriptions = &ColorTarget;
-        PipelineInfo.target_info.depth_stencil_format = GpuDepthFormat_;
-        PipelineInfo.target_info.has_depth_stencil_target = true;
-        PipelineInfo.props = 0;
-
-        GpuPipeline_ = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &PipelineInfo);
-
-        if (GpuStencilSupported_ && StencilPipelinesRequested_)
-        {
-            SDL_GPUColorTargetDescription MaskTarget = ColorTarget;
-            MaskTarget.blend_state.color_write_mask = 0;
-            SDL_GPUGraphicsPipelineCreateInfo MaskInfo = PipelineInfo;
-            MaskInfo.target_info.color_target_descriptions = &MaskTarget;
-            MaskInfo.depth_stencil_state.enable_depth_write = false;
-            MaskInfo.depth_stencil_state.enable_stencil_test = true;
-            MaskInfo.depth_stencil_state.compare_mask = 0xFF;
-            MaskInfo.depth_stencil_state.write_mask = 0xFF;
-            MaskInfo.depth_stencil_state.front_stencil_state = {SDL_GPU_STENCILOP_KEEP, SDL_GPU_STENCILOP_REPLACE,
-                                                                SDL_GPU_STENCILOP_KEEP, SDL_GPU_COMPAREOP_ALWAYS};
-            MaskInfo.depth_stencil_state.back_stencil_state = MaskInfo.depth_stencil_state.front_stencil_state;
-            GpuReflectionMaskPipeline_ = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &MaskInfo);
-
-            SDL_GPUGraphicsPipelineCreateInfo ShadowDepthInfo = PipelineInfo;
-            ShadowDepthInfo.target_info.color_target_descriptions = &MaskTarget;
-            GpuShadowDepthPipeline_ = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &ShadowDepthInfo);
-
-            SDL_GPUGraphicsPipelineCreateInfo ShadowVolumeInfo = PipelineInfo;
-            ShadowVolumeInfo.target_info.color_target_descriptions = &MaskTarget;
-            ShadowVolumeInfo.depth_stencil_state.enable_depth_write = false;
-            // A volume can reach past the far plane, and a clipped back face goes uncounted, which darkens what it
-            // leaves open. Clamped, its faces stay behind everything drawn.
-            ShadowVolumeInfo.rasterizer_state.enable_depth_clip = false;
-            ShadowVolumeInfo.depth_stencil_state.enable_stencil_test = true;
-            ShadowVolumeInfo.depth_stencil_state.compare_mask = 0xFF;
-            ShadowVolumeInfo.depth_stencil_state.write_mask = 0xFF;
-            ShadowVolumeInfo.depth_stencil_state.front_stencil_state = {SDL_GPU_STENCILOP_KEEP, SDL_GPU_STENCILOP_KEEP,
-                                                                        SDL_GPU_STENCILOP_INCREMENT_AND_WRAP,
-                                                                        SDL_GPU_COMPAREOP_ALWAYS};
-            ShadowVolumeInfo.depth_stencil_state.back_stencil_state = {SDL_GPU_STENCILOP_KEEP, SDL_GPU_STENCILOP_KEEP,
-                                                                       SDL_GPU_STENCILOP_DECREMENT_AND_WRAP,
-                                                                       SDL_GPU_COMPAREOP_ALWAYS};
-            // Volumes carry nothing but positions.
-            SDL_GPUVertexBufferDescription ShadowVolumeBuffer{};
-            ShadowVolumeBuffer.slot = 0;
-            ShadowVolumeBuffer.pitch = sizeof(float) * 3;
-            ShadowVolumeBuffer.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
-            SDL_GPUVertexAttribute ShadowVolumePosition{};
-            ShadowVolumePosition.location = 0;
-            ShadowVolumePosition.buffer_slot = 0;
-            ShadowVolumePosition.format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
-            ShadowVolumePosition.offset = 0;
-            ShadowVolumeInfo.vertex_input_state.vertex_buffer_descriptions = &ShadowVolumeBuffer;
-            ShadowVolumeInfo.vertex_input_state.num_vertex_buffers = 1;
-            ShadowVolumeInfo.vertex_input_state.vertex_attributes = &ShadowVolumePosition;
-            ShadowVolumeInfo.vertex_input_state.num_vertex_attributes = 1;
-            SDL_GPUShader* ShadowVolumeVertex = CreateEngineShader("shadow_volume", SDL_GPU_SHADERSTAGE_VERTEX, 0, 2);
-            SDL_GPUShader* ShadowVolumeFragment =
-                CreateEngineShader("shadow_volume", SDL_GPU_SHADERSTAGE_FRAGMENT, 0, 0);
-            if (ShadowVolumeVertex && ShadowVolumeFragment)
-            {
-                ShadowVolumeInfo.vertex_shader = ShadowVolumeVertex;
-                ShadowVolumeInfo.fragment_shader = ShadowVolumeFragment;
-                GpuShadowVolumePipeline_ = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &ShadowVolumeInfo);
-                // A near cap lies against the lit faces it comes from, and passing the depth test would darken them.
-                // Rounding alone can decide that test, so the cap gets a bias of a few depth steps. Only the cap: the
-                // sides decide where a shadow falls.
-                ShadowVolumeInfo.rasterizer_state.enable_depth_bias = true;
-                ShadowVolumeInfo.rasterizer_state.depth_bias_constant_factor = 16.0f;
-                GpuShadowNearCapPipeline_ = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &ShadowVolumeInfo);
-            }
-            if (ShadowVolumeVertex)
-                SDL_ReleaseGPUShader(GpuDevice_, ShadowVolumeVertex);
-            if (ShadowVolumeFragment)
-                SDL_ReleaseGPUShader(GpuDevice_, ShadowVolumeFragment);
-
-            SDL_GPUColorTargetDescription ShadowOverlayTarget = ColorTarget;
-            ShadowOverlayTarget.blend_state.enable_blend = true;
-            SDL_GPUGraphicsPipelineCreateInfo ShadowOverlayInfo = PipelineInfo;
-            ShadowOverlayInfo.target_info.color_target_descriptions = &ShadowOverlayTarget;
-            ShadowOverlayInfo.depth_stencil_state.enable_depth_test = false;
-            ShadowOverlayInfo.depth_stencil_state.enable_depth_write = false;
-            ShadowOverlayInfo.depth_stencil_state.enable_stencil_test = true;
-            ShadowOverlayInfo.depth_stencil_state.compare_mask = 0xFF;
-            ShadowOverlayInfo.depth_stencil_state.write_mask = 0;
-            ShadowOverlayInfo.depth_stencil_state.front_stencil_state = {SDL_GPU_STENCILOP_KEEP, SDL_GPU_STENCILOP_KEEP,
-                                                                         SDL_GPU_STENCILOP_KEEP,
-                                                                         SDL_GPU_COMPAREOP_LESS_OR_EQUAL};
-            ShadowOverlayInfo.depth_stencil_state.back_stencil_state =
-                ShadowOverlayInfo.depth_stencil_state.front_stencil_state;
-            GpuShadowOverlayPipeline_ = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &ShadowOverlayInfo);
-        }
-
-        SDL_GPUGraphicsPipelineCreateInfo OpaqueNoDepthInfo = PipelineInfo;
-        OpaqueNoDepthInfo.depth_stencil_state.enable_depth_write = false;
-        GpuSurfaceOpaqueNoDepthPipelines_[0] = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &OpaqueNoDepthInfo);
-        OpaqueNoDepthInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_LINE;
-        GpuSurfaceOpaqueNoDepthPipelines_[1] = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &OpaqueNoDepthInfo);
-
-        SDL_GPUColorTargetDescription AlphaColorTarget = ColorTarget;
-        AlphaColorTarget.blend_state.enable_blend = true;
-        SDL_GPUGraphicsPipelineCreateInfo AlphaWritePipelineInfo = PipelineInfo;
-        AlphaWritePipelineInfo.target_info.color_target_descriptions = &AlphaColorTarget;
-        GpuPipelineAlphaWrite_ = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &AlphaWritePipelineInfo);
-
-        SDL_GPUGraphicsPipelineCreateInfo TransparentPipelineInfo = PipelineInfo;
-        TransparentPipelineInfo.depth_stencil_state.enable_depth_write = false;
-        TransparentPipelineInfo.target_info.color_target_descriptions = &AlphaColorTarget;
-        GpuPipelineTransparent_ = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &TransparentPipelineInfo);
-
-        // Additive blend pipeline for ghost mode 0 (SRC_ALPHA / ONE).
-        SDL_GPUColorTargetDescription AdditiveColorTarget = AlphaColorTarget;
-        AdditiveColorTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-        AdditiveColorTarget.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-        SDL_GPUGraphicsPipelineCreateInfo AdditivePipelineInfo = PipelineInfo;
-        AdditivePipelineInfo.depth_stencil_state.enable_depth_write = false;
-        AdditivePipelineInfo.target_info.color_target_descriptions = &AdditiveColorTarget;
-        GpuPipelineAdditive_ = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &AdditivePipelineInfo);
-
-        // Static terrain: world-space position, normal and UV per vertex, and the attributes the shader expects
-        // but a terrain does not vary (colour, auxiliary UVs) read once per instance from a GpuVertex record.
-        SDL_GPUVertexBufferDescription TerrainBuffers[2]{};
-        TerrainBuffers[0].slot = 0;
-        TerrainBuffers[0].pitch = sizeof(TerrainVertex);
-        TerrainBuffers[0].input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
-        TerrainBuffers[1].slot = 1;
-        TerrainBuffers[1].pitch = sizeof(GpuVertex);
-        TerrainBuffers[1].input_rate = SDL_GPU_VERTEXINPUTRATE_INSTANCE;
-        SDL_GPUVertexAttribute TerrainAttributes[15]{};
-        std::copy(std::begin(Attributes), std::end(Attributes), std::begin(TerrainAttributes));
-        for (SDL_GPUVertexAttribute& Attribute : TerrainAttributes)
-            Attribute.buffer_slot = 1;
-        TerrainAttributes[0].buffer_slot = 0;
-        TerrainAttributes[0].offset = offsetof(TerrainVertex, Position);
-        TerrainAttributes[1].buffer_slot = 0;
-        TerrainAttributes[1].offset = offsetof(TerrainVertex, Normal);
-        TerrainAttributes[3].buffer_slot = 0;
-        TerrainAttributes[3].offset = offsetof(TerrainVertex, Uv);
-        SDL_GPUGraphicsPipelineCreateInfo TerrainInfo = PipelineInfo;
-        TerrainInfo.vertex_input_state.vertex_buffer_descriptions = TerrainBuffers;
-        TerrainInfo.vertex_input_state.num_vertex_buffers = 2;
-        TerrainInfo.vertex_input_state.vertex_attributes = TerrainAttributes;
-        // The CPU path culls terrain triangles facing away from the camera; the GPU does it here.
-        TerrainInfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_BACK;
-        TerrainInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
-        GpuTerrainPipelines_[0] = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &TerrainInfo);
-        SDL_GPUGraphicsPipelineCreateInfo TerrainDepthInfo = TerrainInfo;
-        SDL_GPUColorTargetDescription TerrainDepthTarget = ColorTarget;
-        TerrainDepthTarget.blend_state.color_write_mask = 0;
-        TerrainDepthInfo.target_info.color_target_descriptions = &TerrainDepthTarget;
-        GpuTerrainPipelines_[2] = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &TerrainDepthInfo);
-        TerrainInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_LINE;
-        GpuTerrainPipelines_[1] = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &TerrainInfo);
-
-        // GPU-resident object meshes, through VSMesh: object-space position, normal, colour and texture coordinates
-        // per vertex, and each instance's GpuMeshInstance record.
-        if (SDL_GPUShader* MeshShader =
-                CreateEngineShader("dbclassic_mesh", SDL_GPU_SHADERSTAGE_VERTEX, 0, 2, "VSMesh"))
-        {
-            SDL_GPUVertexBufferDescription MeshBuffers[2]{TerrainBuffers[0], TerrainBuffers[1]};
-            MeshBuffers[0].pitch = sizeof(GpuMeshVertex);
-            MeshBuffers[1].pitch = sizeof(GpuMeshInstance);
-            SDL_GPUVertexAttribute MeshAttributes[15]{};
-            const Uint32 VertexOffsets[4]{offsetof(GpuMeshVertex, Position), offsetof(GpuMeshVertex, Normal),
-                                          offsetof(GpuMeshVertex, Color), offsetof(GpuMeshVertex, Uv)};
-            const SDL_GPUVertexElementFormat VertexFormats[4]{
-                SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-                SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2};
-            for (Uint32 Location = 0; Location < 15; ++Location)
-            {
-                SDL_GPUVertexAttribute& Attribute = MeshAttributes[Location];
-                Attribute.location = Location;
-                Attribute.buffer_slot = Location < 4 ? 0 : 1;
-                // The instance record is eleven consecutive float4s.
-                Attribute.format = Location < 4 ? VertexFormats[Location] : SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4;
-                Attribute.offset =
-                    Location < 4 ? VertexOffsets[Location] : (Location - 4) * static_cast<Uint32>(sizeof(float) * 4);
-            }
-            SDL_GPUGraphicsPipelineCreateInfo MeshInfo = PipelineInfo;
-            MeshInfo.vertex_shader = MeshShader;
-            MeshInfo.vertex_input_state.vertex_buffer_descriptions = MeshBuffers;
-            MeshInfo.vertex_input_state.num_vertex_buffers = 2;
-            MeshInfo.vertex_input_state.vertex_attributes = MeshAttributes;
-            // The CPU path culls the triangles facing away from the camera; the GPU does it here. Object triangles
-            // wind the other way round from terrain ones.
-            MeshInfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_CLOCKWISE;
-            for (std::size_t Index = 0; Index < GpuMeshPipelines_.size(); ++Index)
-            {
-                MeshInfo.rasterizer_state.cull_mode = Index < 2 ? SDL_GPU_CULLMODE_BACK : SDL_GPU_CULLMODE_NONE;
-                MeshInfo.rasterizer_state.fill_mode = Index % 2 == 0 ? SDL_GPU_FILLMODE_FILL : SDL_GPU_FILLMODE_LINE;
-                GpuMeshPipelines_[Index] = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &MeshInfo);
-            }
-            SDL_ReleaseGPUShader(GpuDevice_, MeshShader);
-        }
-
-        // Wireframe surfaces rasterise the same triangles as lines.
-        SDL_GPUGraphicsPipelineCreateInfo WireInfo = PipelineInfo;
-        WireInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_LINE;
-        GpuPipelineWireframe_ = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &WireInfo);
-        SDL_GPUGraphicsPipelineCreateInfo AlphaWriteWireInfo = AlphaWritePipelineInfo;
-        AlphaWriteWireInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_LINE;
-        GpuPipelineAlphaWriteWireframe_ = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &AlphaWriteWireInfo);
-        SDL_GPUGraphicsPipelineCreateInfo TransparentWireInfo = TransparentPipelineInfo;
-        TransparentWireInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_LINE;
-        GpuPipelineTransparentWireframe_ = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &TransparentWireInfo);
-        SDL_GPUGraphicsPipelineCreateInfo AdditiveWireInfo = AdditivePipelineInfo;
-        AdditiveWireInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_LINE;
-        GpuPipelineAdditiveWireframe_ = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &AdditiveWireInfo);
-
-        const SDL_GPUColorTargetDescription* SurfaceTargets[3]{&ColorTarget, &AlphaColorTarget, &AdditiveColorTarget};
-        const int StencilVariants = GpuStencilSupported_ && StencilPipelinesRequested_ ? 2 : 1;
-        for (int StencilTest = 0; StencilTest < StencilVariants; ++StencilTest)
-        {
-            for (int DepthTest = 0; DepthTest < 2; ++DepthTest)
-            {
-                for (int DepthWrite = 0; DepthWrite < 2; ++DepthWrite)
-                {
-                    for (int Wireframe = 0; Wireframe < 2; ++Wireframe)
-                    {
-                        for (int Blend = 0; Blend < 3; ++Blend)
-                        {
-                            SDL_GPUGraphicsPipelineCreateInfo SurfaceInfo = PipelineInfo;
-                            SurfaceInfo.depth_stencil_state.enable_depth_test = DepthTest != 0;
-                            SurfaceInfo.depth_stencil_state.enable_depth_write = DepthWrite != 0;
-                            SurfaceInfo.depth_stencil_state.enable_stencil_test = StencilTest != 0;
-                            if (StencilTest != 0)
-                            {
-                                SurfaceInfo.depth_stencil_state.compare_mask = 0xFF;
-                                SurfaceInfo.depth_stencil_state.write_mask = 0;
-                                SurfaceInfo.depth_stencil_state.front_stencil_state = {
-                                    SDL_GPU_STENCILOP_KEEP, SDL_GPU_STENCILOP_KEEP, SDL_GPU_STENCILOP_KEEP,
-                                    SDL_GPU_COMPAREOP_EQUAL};
-                                SurfaceInfo.depth_stencil_state.back_stencil_state =
-                                    SurfaceInfo.depth_stencil_state.front_stencil_state;
-                            }
-                            SurfaceInfo.rasterizer_state.fill_mode =
-                                Wireframe != 0 ? SDL_GPU_FILLMODE_LINE : SDL_GPU_FILLMODE_FILL;
-                            SurfaceInfo.target_info.color_target_descriptions = SurfaceTargets[Blend];
-                            const size_t Index = static_cast<size_t>(Blend + Wireframe * 3 + DepthWrite * 6 +
-                                                                     DepthTest * 12 + StencilTest * 24);
-                            GpuSurfaceDepthPipelines_[Index] = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &SurfaceInfo);
-                        }
-                    }
-                }
-            }
-        }
-
-        for (int Mode = 0; Mode < 5; ++Mode)
-        {
-            SDL_GPUColorTargetDescription GhostTarget = AlphaColorTarget;
-            switch (Mode)
-            {
-                case 0:
-                    GhostTarget.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-                    GhostTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR;
-                    break;
-                case 1:
-                    GhostTarget.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_DST_COLOR;
-                    GhostTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_COLOR;
-                    break;
-                case 2:
-                    GhostTarget.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_COLOR;
-                    GhostTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-                    break;
-                case 3:
-                    GhostTarget.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
-                    GhostTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
-                    break;
-                case 4:
-                    GhostTarget.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_COLOR;
-                    GhostTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_DST_COLOR;
-                    break;
-            }
-            GhostTarget.blend_state.src_alpha_blendfactor = GhostTarget.blend_state.src_color_blendfactor;
-            GhostTarget.blend_state.dst_alpha_blendfactor = GhostTarget.blend_state.dst_color_blendfactor;
-            for (int StencilTest = 0; StencilTest < StencilVariants; ++StencilTest)
-            {
-                for (int DepthTest = 0; DepthTest < 2; ++DepthTest)
-                {
-                    for (int DepthWrite = 0; DepthWrite < 2; ++DepthWrite)
-                    {
-                        SDL_GPUGraphicsPipelineCreateInfo GhostInfo = PipelineInfo;
-                        GhostInfo.depth_stencil_state.enable_depth_test = DepthTest != 0;
-                        GhostInfo.depth_stencil_state.enable_depth_write = DepthWrite != 0;
-                        GhostInfo.depth_stencil_state.enable_stencil_test = StencilTest != 0;
-                        if (StencilTest != 0)
-                        {
-                            GhostInfo.depth_stencil_state.compare_mask = 0xFF;
-                            GhostInfo.depth_stencil_state.write_mask = 0;
-                            GhostInfo.depth_stencil_state.front_stencil_state = {
-                                SDL_GPU_STENCILOP_KEEP, SDL_GPU_STENCILOP_KEEP, SDL_GPU_STENCILOP_KEEP,
-                                SDL_GPU_COMPAREOP_EQUAL};
-                            GhostInfo.depth_stencil_state.back_stencil_state =
-                                GhostInfo.depth_stencil_state.front_stencil_state;
-                        }
-                        GhostInfo.target_info.color_target_descriptions = &GhostTarget;
-                        const size_t Index =
-                            static_cast<size_t>(Mode * 8 + DepthTest * 4 + DepthWrite * 2 + StencilTest * 40);
-                        GpuSurfaceGhostPipelines_[Index] = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &GhostInfo);
-                        GhostInfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_LINE;
-                        GpuSurfaceGhostPipelines_[Index + 1] = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &GhostInfo);
-                    }
-                }
-            }
-        }
-
-        SDL_ReleaseGPUShader(GpuDevice_, VertexShader);
-        SDL_ReleaseGPUShader(GpuDevice_, FragmentShader);
-
-        if (!GpuPipeline_ || !GpuPipelineAlphaWrite_ || !GpuPipelineTransparent_ || !GpuPipelineAdditive_ ||
-            !GpuPipelineWireframe_ || !GpuPipelineAlphaWriteWireframe_ || !GpuPipelineTransparentWireframe_ ||
-            !GpuPipelineAdditiveWireframe_ ||
-            (GpuStencilSupported_ && StencilPipelinesRequested_ &&
-             (!GpuReflectionMaskPipeline_ || !GpuShadowDepthPipeline_ || !GpuShadowNearCapPipeline_ ||
-              !GpuShadowVolumePipeline_ || !GpuShadowOverlayPipeline_)) ||
-            std::any_of(GpuSurfaceOpaqueNoDepthPipelines_.begin(), GpuSurfaceOpaqueNoDepthPipelines_.end(),
-                        [](SDL_GPUGraphicsPipeline* Pipeline) { return Pipeline == nullptr; }) ||
-            std::any_of(GpuTerrainPipelines_.begin(), GpuTerrainPipelines_.end(),
-                        [](SDL_GPUGraphicsPipeline* Pipeline) { return Pipeline == nullptr; }) ||
-            std::any_of(GpuMeshPipelines_.begin(), GpuMeshPipelines_.end(),
-                        [](SDL_GPUGraphicsPipeline* Pipeline) { return Pipeline == nullptr; }) ||
-            std::any_of(GpuSurfaceDepthPipelines_.begin(),
-                        GpuSurfaceDepthPipelines_.begin() + (StencilVariants == 2 ? 48 : 24),
-                        [](SDL_GPUGraphicsPipeline* Pipeline) { return Pipeline == nullptr; }) ||
-            std::any_of(GpuSurfaceGhostPipelines_.begin(),
-                        GpuSurfaceGhostPipelines_.begin() + (StencilVariants == 2 ? 80 : 40),
-                        [](SDL_GPUGraphicsPipeline* Pipeline) { return Pipeline == nullptr; }))
-        {
-            DBC_LOG_ERROR("SDL_CreateGPUGraphicsPipeline failed: {}", SDL_GetError());
+        // Warm only the core universal pipelines at startup; every other variant compiles lazily on demand.
+        PipelineKey CoreKey{};
+        CoreKey.ColorFormat = GpuColorFormat_;
+        CoreKey.DepthFormat = GpuDepthFormat_;
+        CoreKey.Shader = PipelineShader::TriFull;
+        GpuPipeline_ = GetPipeline(CoreKey);
+        if (!GpuPipeline_)
             return false;
-        }
+        CoreKey.Shader = PipelineShader::TriSimpleOpaque;
+        if (!GetPipeline(CoreKey))
+            return false;
+        CoreKey.Shader = PipelineShader::TriSimple;
+        if (!GetPipeline(CoreKey))
+            return false;
+        CoreKey.DepthWrite = false;
+        if (!GetPipeline(CoreKey))
+            return false;
+        CoreKey.Blend = PipelineBlend::Alpha;
+        if (!GetPipeline(CoreKey))
+            return false;
+        if (!MeshPipeline(true, false, true, true) || !TerrainPipeline(false, true, true))
+            return false;
 
         SDL_GPUSamplerCreateInfo SamplerInfo{};
         SamplerInfo.min_filter = SDL_GPU_FILTER_LINEAR;
@@ -1709,6 +2341,8 @@ namespace dbc
         const auto It = Effects_.find(EffectId);
         if (It == Effects_.end() || !GpuDevice_)
             return nullptr;
+        if (StencilTest && !GpuStencilSupported_)
+            return nullptr;
         EffectResource& Effect = It->second;
         const auto TechniqueIt = Effect.Techniques.find(Effect.CurrentTechnique);
         if (TechniqueIt == Effect.Techniques.end())
@@ -1720,50 +2354,55 @@ namespace dbc
         if (Technique.Pipelines[PipelineIndex])
             return Technique.Pipelines[PipelineIndex];
 
-        SDL_GPUShader* VertexShader = CreateGpuShader(Technique.Vertex, SDL_GPU_SHADERSTAGE_VERTEX);
-        SDL_GPUShader* FragmentShader = CreateGpuShader(Technique.Fragment, SDL_GPU_SHADERSTAGE_FRAGMENT);
-        if (!VertexShader || !FragmentShader)
+        if (!Technique.VertexShader)
+            Technique.VertexShader = CreateGpuShader(Technique.Vertex, SDL_GPU_SHADERSTAGE_VERTEX);
+        if (!Technique.FragmentShader)
+            Technique.FragmentShader = CreateGpuShader(Technique.Fragment, SDL_GPU_SHADERSTAGE_FRAGMENT);
+        if (!Technique.VertexShader || !Technique.FragmentShader)
         {
-            if (VertexShader)
-                SDL_ReleaseGPUShader(GpuDevice_, VertexShader);
-            if (FragmentShader)
-                SDL_ReleaseGPUShader(GpuDevice_, FragmentShader);
+            if (!Effect.PipelineFailureReported)
+                DBC_LOG_ERROR("effect shader creation failed ({}): {}", Effect.ManifestPath, SDL_GetError());
+            Effect.PipelineFailureReported = true;
             return nullptr;
         }
 
-        const bool Created = CreatePipelineSet(VertexShader, FragmentShader, Technique.Pipelines);
-        SDL_ReleaseGPUShader(GpuDevice_, VertexShader);
-        SDL_ReleaseGPUShader(GpuDevice_, FragmentShader);
+        SDL_GPUGraphicsPipeline* Created = CreateEffectPipelineVariant(
+            Technique.VertexShader, Technique.FragmentShader, BlendIndex, Wireframe, DepthTest, DepthWrite,
+            StencilTest);
         if (!Created)
         {
-            ReleaseEffectPipelines(Effect);
             if (!Effect.PipelineFailureReported)
                 DBC_LOG_ERROR("effect pipeline creation failed ({}): {}", Effect.ManifestPath, SDL_GetError());
             Effect.PipelineFailureReported = true;
             return nullptr;
         }
         Effect.PipelineFailureReported = false;
-        return Technique.Pipelines[PipelineIndex];
+        Technique.Pipelines[PipelineIndex] = Created;
+        return Created;
     }
 
-    bool GraphicsDeviceSystem::CreatePipelineSet(SDL_GPUShader* VertexShader, SDL_GPUShader* FragmentShader,
-                                                 std::array<SDL_GPUGraphicsPipeline*, 64>& Pipelines)
+    SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::CreateEffectPipelineVariant(SDL_GPUShader* VertexShader,
+                                                                               SDL_GPUShader* FragmentShader, int Blend,
+                                                                               bool Wireframe, bool DepthTest,
+                                                                               bool DepthWrite, bool StencilTest)
     {
         if (!GpuDevice_ || GpuColorFormat_ == SDL_GPU_TEXTUREFORMAT_INVALID ||
             GpuDepthFormat_ == SDL_GPU_TEXTUREFORMAT_INVALID)
-            return false;
+            return nullptr;
 
         SDL_GPUColorTargetDescription ColorTarget{};
         ColorTarget.format = GpuColorFormat_;
-        ColorTarget.blend_state.enable_blend = false;
+        ColorTarget.blend_state.enable_blend = Blend != 0;
         ColorTarget.blend_state.enable_color_write_mask = true;
         ColorTarget.blend_state.color_write_mask = 0xF;
         ColorTarget.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
         ColorTarget.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
         ColorTarget.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
-        ColorTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        ColorTarget.blend_state.dst_color_blendfactor =
+            Blend == 3 ? SDL_GPU_BLENDFACTOR_ONE : SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
         ColorTarget.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
-        ColorTarget.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+        ColorTarget.blend_state.dst_alpha_blendfactor =
+            Blend == 3 ? SDL_GPU_BLENDFACTOR_ONE : SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
 
         SDL_GPUVertexBufferDescription VertexBuffer{};
         VertexBuffer.slot = 0;
@@ -1779,109 +2418,58 @@ namespace dbc
         Attributes[5] = {5, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(GpuVertex, BoxBrR)};
         Attributes[6] = {6, 0, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(GpuVertex, BoxBlR)};
 
-        SDL_GPUGraphicsPipelineCreateInfo Pipeline{};
-        Pipeline.vertex_shader = VertexShader;
-        Pipeline.fragment_shader = FragmentShader;
-        Pipeline.vertex_input_state.vertex_buffer_descriptions = &VertexBuffer;
-        Pipeline.vertex_input_state.num_vertex_buffers = 1;
-        Pipeline.vertex_input_state.vertex_attributes = Attributes;
-        Pipeline.vertex_input_state.num_vertex_attributes = 7;
-        Pipeline.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
-        Pipeline.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-        Pipeline.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-        Pipeline.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
-        Pipeline.rasterizer_state.enable_depth_clip = true;
-        Pipeline.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-        Pipeline.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
-        Pipeline.depth_stencil_state.enable_depth_test = true;
-        Pipeline.depth_stencil_state.enable_depth_write = true;
-        Pipeline.target_info.num_color_targets = 1;
-        Pipeline.target_info.color_target_descriptions = &ColorTarget;
-        Pipeline.target_info.depth_stencil_format = GpuDepthFormat_;
-        Pipeline.target_info.has_depth_stencil_target = true;
-
-        SDL_GPUColorTargetDescription AlphaTarget = ColorTarget;
-        AlphaTarget.blend_state.enable_blend = true;
-        SDL_GPUColorTargetDescription AdditiveTarget = AlphaTarget;
-        AdditiveTarget.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-        AdditiveTarget.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
-        const SDL_GPUColorTargetDescription* Targets[4]{&ColorTarget, &AlphaTarget, &AlphaTarget, &AdditiveTarget};
-        const int StencilVariants = GpuStencilSupported_ && StencilPipelinesRequested_ ? 2 : 1;
-        for (int StencilTest = 0; StencilTest < StencilVariants; ++StencilTest)
+        SDL_GPUGraphicsPipelineCreateInfo Variant{};
+        Variant.vertex_shader = VertexShader;
+        Variant.fragment_shader = FragmentShader;
+        Variant.vertex_input_state.vertex_buffer_descriptions = &VertexBuffer;
+        Variant.vertex_input_state.num_vertex_buffers = 1;
+        Variant.vertex_input_state.vertex_attributes = Attributes;
+        Variant.vertex_input_state.num_vertex_attributes = 7;
+        Variant.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+        Variant.rasterizer_state.fill_mode = Wireframe ? SDL_GPU_FILLMODE_LINE : SDL_GPU_FILLMODE_FILL;
+        Variant.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+        Variant.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+        Variant.rasterizer_state.enable_depth_clip = true;
+        Variant.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        Variant.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
+        Variant.depth_stencil_state.enable_depth_test = DepthTest;
+        Variant.depth_stencil_state.enable_depth_write = DepthWrite;
+        Variant.depth_stencil_state.enable_stencil_test = StencilTest;
+        if (StencilTest)
         {
-            for (int DepthTest = 0; DepthTest < 2; ++DepthTest)
-            {
-                for (int DepthWrite = 0; DepthWrite < 2; ++DepthWrite)
-                {
-                    for (int Wireframe = 0; Wireframe < 2; ++Wireframe)
-                    {
-                        for (int Blend = 0; Blend < 4; ++Blend)
-                        {
-                            SDL_GPUGraphicsPipelineCreateInfo Variant = Pipeline;
-                            Variant.depth_stencil_state.enable_depth_test = DepthTest != 0;
-                            Variant.depth_stencil_state.enable_depth_write = DepthWrite != 0;
-                            Variant.depth_stencil_state.enable_stencil_test = StencilTest != 0;
-                            if (StencilTest != 0)
-                            {
-                                Variant.depth_stencil_state.compare_mask = 0xFF;
-                                Variant.depth_stencil_state.write_mask = 0;
-                                Variant.depth_stencil_state.front_stencil_state = {
-                                    SDL_GPU_STENCILOP_KEEP, SDL_GPU_STENCILOP_KEEP, SDL_GPU_STENCILOP_KEEP,
-                                    SDL_GPU_COMPAREOP_EQUAL};
-                                Variant.depth_stencil_state.back_stencil_state =
-                                    Variant.depth_stencil_state.front_stencil_state;
-                            }
-                            Variant.rasterizer_state.fill_mode =
-                                Wireframe != 0 ? SDL_GPU_FILLMODE_LINE : SDL_GPU_FILLMODE_FILL;
-                            Variant.target_info.color_target_descriptions = Targets[Blend];
-                            const std::size_t Index = static_cast<std::size_t>(Blend + Wireframe * 4 + DepthWrite * 8 +
-                                                                               DepthTest * 16 + StencilTest * 32);
-                            Pipelines[Index] = SDL_CreateGPUGraphicsPipeline(GpuDevice_, &Variant);
-                        }
-                    }
-                }
-            }
+            Variant.depth_stencil_state.compare_mask = 0xFF;
+            Variant.depth_stencil_state.write_mask = 0;
+            Variant.depth_stencil_state.front_stencil_state = {SDL_GPU_STENCILOP_KEEP, SDL_GPU_STENCILOP_KEEP,
+                                                               SDL_GPU_STENCILOP_KEEP, SDL_GPU_COMPAREOP_EQUAL};
+            Variant.depth_stencil_state.back_stencil_state = Variant.depth_stencil_state.front_stencil_state;
         }
+        Variant.target_info.num_color_targets = 1;
+        Variant.target_info.color_target_descriptions = &ColorTarget;
+        Variant.target_info.depth_stencil_format = GpuDepthFormat_;
+        Variant.target_info.has_depth_stencil_target = true;
 
-        return std::all_of(Pipelines.begin(), Pipelines.begin() + (StencilVariants == 2 ? 64 : 32),
-                           [](SDL_GPUGraphicsPipeline* Value) { return Value; });
+        return SDL_CreateGPUGraphicsPipeline(GpuDevice_, &Variant);
     }
 
     bool GraphicsDeviceSystem::EnsureStencilPipelines()
     {
         if (!GpuDevice_ || !GpuStencilSupported_)
             return false;
-        if (StencilPipelinesRequested_ && GpuReflectionMaskPipeline_ && GpuShadowDepthPipeline_ &&
-            GpuShadowNearCapPipeline_ && GpuShadowVolumePipeline_ && GpuShadowOverlayPipeline_)
-            return true;
-        if (!SDL_WaitForGPUIdle(GpuDevice_))
-            return false;
-        StencilPipelinesRequested_ = true;
-        ReleaseGpuPipelineResources();
-        return CreateGpuPipeline() && GpuStencilSupported_ && GpuReflectionMaskPipeline_ && GpuShadowDepthPipeline_ &&
-               GpuShadowNearCapPipeline_ && GpuShadowVolumePipeline_ && GpuShadowOverlayPipeline_;
+        // Lazily compiles only the 5 stencil pipelines without stalling or tearing down existing resources.
+        return ReflectionMaskPipeline() != nullptr && ShadowDepthPipeline() != nullptr &&
+               ShadowNearCapPipeline() != nullptr && ShadowVolumePipeline() != nullptr &&
+               ShadowOverlayPipeline() != nullptr;
     }
 
     [[nodiscard]] bool GraphicsDeviceSystem::EnsureGpuCaptureTarget(Uint32 Width, Uint32 Height)
     {
-        if (!GpuDevice_ || !Renderer_ || Width == 0 || Height == 0)
+        if (!GpuDevice_ || Width == 0 || Height == 0)
         {
             return false;
         }
-        if (GpuCaptureTexture_ && GpuFinalColorTexture_ && GpuCaptureSdlTexture_ && GpuFinalColorSdlTexture_ &&
-            GpuCaptureWidth_ == Width && GpuCaptureHeight_ == Height)
+        if (GpuCaptureTexture_ && GpuFinalColorTexture_ && GpuCaptureWidth_ == Width && GpuCaptureHeight_ == Height)
         {
             return true;
-        }
-        if (GpuCaptureSdlTexture_)
-        {
-            SDL_DestroyTexture(GpuCaptureSdlTexture_);
-            GpuCaptureSdlTexture_ = nullptr;
-        }
-        if (GpuFinalColorSdlTexture_)
-        {
-            SDL_DestroyTexture(GpuFinalColorSdlTexture_);
-            GpuFinalColorSdlTexture_ = nullptr;
         }
         if (GpuCaptureTexture_)
         {
@@ -1924,135 +2512,162 @@ namespace dbc
             return false;
         }
 
-        SDL_PixelFormat PixelFormat = SDL_GetPixelFormatFromGPUTextureFormat(GpuCaptureFormat_);
-        if (PixelFormat == SDL_PIXELFORMAT_UNKNOWN)
-            PixelFormat = SDL_PIXELFORMAT_RGBA32;
-        const auto WrapTexture = [&](SDL_GPUTexture* Texture, SDL_TextureAccess Access)
-        {
-            const SDL_PropertiesID Properties = SDL_CreateProperties();
-            if (Properties == 0)
-                return static_cast<SDL_Texture*>(nullptr);
-            SDL_SetNumberProperty(Properties, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, PixelFormat);
-            SDL_SetNumberProperty(Properties, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, Access);
-            SDL_SetNumberProperty(Properties, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, Width);
-            SDL_SetNumberProperty(Properties, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, Height);
-            SDL_SetNumberProperty(Properties, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, SDL_COLORSPACE_SRGB);
-            SDL_SetPointerProperty(Properties, SDL_PROP_TEXTURE_CREATE_GPU_TEXTURE_POINTER, Texture);
-            SDL_Texture* Result = SDL_CreateTextureWithProperties(Renderer_, Properties);
-            SDL_DestroyProperties(Properties);
-            return Result;
-        };
-        GpuCaptureSdlTexture_ = WrapTexture(GpuCaptureTexture_, SDL_TEXTUREACCESS_STATIC);
-        GpuFinalColorSdlTexture_ = WrapTexture(GpuFinalColorTexture_, SDL_TEXTUREACCESS_TARGET);
-        if (!GpuCaptureSdlTexture_ || !GpuFinalColorSdlTexture_ ||
-            !SDL_SetTextureBlendMode(GpuCaptureSdlTexture_, SDL_BLENDMODE_NONE) ||
-            !SDL_SetTextureScaleMode(GpuCaptureSdlTexture_, SDL_SCALEMODE_NEAREST))
-        {
-            DBC_LOG_ERROR("EnsureGpuCaptureTarget texture wrapping failed ({}x{}): {}", Width, Height, SDL_GetError());
-            if (GpuCaptureSdlTexture_)
-            {
-                SDL_DestroyTexture(GpuCaptureSdlTexture_);
-                GpuCaptureSdlTexture_ = nullptr;
-            }
-            if (GpuFinalColorSdlTexture_)
-            {
-                SDL_DestroyTexture(GpuFinalColorSdlTexture_);
-                GpuFinalColorSdlTexture_ = nullptr;
-            }
-            SDL_ReleaseGPUTexture(GpuDevice_, GpuCaptureTexture_);
-            SDL_ReleaseGPUTexture(GpuDevice_, GpuFinalColorTexture_);
-            GpuCaptureTexture_ = nullptr;
-            GpuFinalColorTexture_ = nullptr;
-            return false;
-        }
         GpuCaptureWidth_ = Width;
         GpuCaptureHeight_ = Height;
         return true;
     }
 
-    [[nodiscard]] bool GraphicsDeviceSystem::ApplyFinalColorScale(float Red, float Green, float Blue)
+    [[nodiscard]] bool GraphicsDeviceSystem::RecordFinalColorScale(SDL_GPUCommandBuffer* Cmd, SDL_GPUTexture* Source,
+                                                                   SDL_GPUTexture* Destination, Uint32 DstX,
+                                                                   Uint32 DstY, Uint32 DstW, Uint32 DstH, float Red,
+                                                                   float Green, float Blue, bool Clear)
     {
-        if (!Renderer_ || !GpuCaptureSdlTexture_ || !GpuFinalColorSdlTexture_)
+        if (!GpuDevice_ || !Cmd || !Source || !Destination || !GpuSamplerNearest_ || DstW == 0 || DstH == 0)
             return false;
-        if (!SDL_SetRenderTarget(Renderer_, GpuFinalColorSdlTexture_) ||
-            !SDL_SetRenderDrawColorFloat(Renderer_, 0.0f, 0.0f, 0.0f, 1.0f) || !SDL_RenderClear(Renderer_) ||
-            !SDL_SetTextureColorModFloat(GpuCaptureSdlTexture_, Red, Green, Blue) ||
-            !SDL_RenderTexture(Renderer_, GpuCaptureSdlTexture_, nullptr, nullptr) || !SDL_RenderPresent(Renderer_))
+        if (!FinalColorTransferPipeline_)
         {
-            DBC_LOG_ERROR("Final color transform failed: {}", SDL_GetError());
+            FinalColorTransferPipeline_ = CreateTransferPipeline(GpuColorFormat_);
+            if (!FinalColorTransferPipeline_)
+            {
+                DBC_LOG_ERROR("Final color transfer pipeline creation failed: {}", SDL_GetError());
+                return false;
+            }
+        }
+        SDL_GPUColorTargetInfo Color{};
+        Color.texture = Destination;
+        Color.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 1.0f};
+        Color.load_op = Clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_DONT_CARE;
+        Color.store_op = SDL_GPU_STOREOP_STORE;
+        BeginPassTiming(Cmd, "FinalColorScale");
+        SDL_GPURenderPass* Pass = SDL_BeginGPURenderPass(Cmd, &Color, 1, nullptr);
+        if (!Pass)
+        {
+            CancelPassTiming(Cmd);
+            DBC_LOG_ERROR("Final color transform pass failed: {}", SDL_GetError());
             return false;
         }
+        SDL_BindGPUGraphicsPipeline(Pass, FinalColorTransferPipeline_);
+        const SDL_GPUViewport Viewport{static_cast<float>(DstX), static_cast<float>(DstY), static_cast<float>(DstW),
+                                       static_cast<float>(DstH), 0.0f, 1.0f};
+        SDL_SetGPUViewport(Pass, &Viewport);
+        const bool Srgb = IsSrgbFormat(GpuColorFormat_);
+        const std::array<float, 8> Uniforms{Red, Green, Blue, Srgb ? 1.0f : 0.0f, Srgb ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
+        SDL_PushGPUFragmentUniformData(Cmd, 0, Uniforms.data(), sizeof(Uniforms));
+        const SDL_GPUTextureSamplerBinding Binding{Source, Clear ? GpuSampler_ : GpuSamplerNearest_};
+        SDL_BindGPUFragmentSamplers(Pass, 0, &Binding, 1);
+        SDL_DrawGPUPrimitives(Pass, 3, 1, 0, 0);
+        SDL_EndGPURenderPass(Pass);
         return true;
     }
 
-    [[nodiscard]] bool GraphicsDeviceSystem::EnsureGpuDepthTarget(Uint32 Width, Uint32 Height, int Index)
+    [[nodiscard]] bool GraphicsDeviceSystem::EnsureGpuDepthTarget(Uint32 Width, Uint32 Height, int Index,
+                                                                  bool NeedsStore)
     {
         if (Index < 0 || Index > 1)
-        {
             return false;
-        }
         if (!GpuDevice_ || GpuDepthFormat_ == SDL_GPU_TEXTUREFORMAT_INVALID || Width == 0 || Height == 0)
-        {
             return false;
-        }
-        if (GpuDepthTexture_[Index] && GpuDepthWidth_[Index] == Width && GpuDepthHeight_[Index] == Height)
+
+        if (!NeedsStore)
         {
+            if (GpuDepthTexture_[Index] && GpuDepthWidth_[Index] == Width && GpuDepthHeight_[Index] == Height)
+                return true;
+            if (GpuDepthTexture_[Index])
+            {
+                SDL_ReleaseGPUTexture(GpuDevice_, GpuDepthTexture_[Index]);
+                GpuDepthTexture_[Index] = nullptr;
+            }
+            const bool Transient = Capabilities_.TransientTextures;
+            GpuDepthTexture_[Index] = CreateDepthStencilTexture(Width, Height, GpuDepthFormat_, 1,
+                                                                SDL_GPU_SAMPLECOUNT_1, Transient, false);
+            if (!GpuDepthTexture_[Index] && Transient)
+            {
+                GpuDepthTexture_[Index] = CreateDepthStencilTexture(Width, Height, GpuDepthFormat_, 1,
+                                                                    SDL_GPU_SAMPLECOUNT_1, false, false);
+                GpuDepthIsTransient_[Index] = false;
+            }
+            else
+            {
+                GpuDepthIsTransient_[Index] = Transient;
+            }
+            if (!GpuDepthTexture_[Index])
+            {
+                DBC_LOG_ERROR("SDL_CreateGPUTexture(depth[{}]) failed: {}", Index, SDL_GetError());
+                GpuDepthWidth_[Index] = 0;
+                GpuDepthHeight_[Index] = 0;
+                return false;
+            }
+            GpuDepthWidth_[Index] = Width;
+            GpuDepthHeight_[Index] = Height;
             return true;
         }
-        if (GpuDepthTexture_[Index])
-        {
-            SDL_ReleaseGPUTexture(GpuDevice_, GpuDepthTexture_[Index]);
-            GpuDepthTexture_[Index] = nullptr;
-        }
 
-        SDL_GPUTextureCreateInfo DepthInfo{};
-        DepthInfo.type = SDL_GPU_TEXTURETYPE_2D;
-        DepthInfo.format = GpuDepthFormat_;
-        DepthInfo.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
-        DepthInfo.width = Width;
-        DepthInfo.height = Height;
-        DepthInfo.layer_count_or_depth = 1;
-        DepthInfo.num_levels = 1;
-        DepthInfo.sample_count = SDL_GPU_SAMPLECOUNT_1;
-        DepthInfo.props = 0;
-        GpuDepthTexture_[Index] = SDL_CreateGPUTexture(GpuDevice_, &DepthInfo);
-        if (!GpuDepthTexture_[Index])
+        // If default depth is non-transient, it is already storable.
+        if (!Capabilities_.TransientTextures)
+            return EnsureGpuDepthTarget(Width, Height, Index, false);
+
+        if (GpuStorableDepthTexture_[Index] && GpuStorableDepthWidth_[Index] == Width &&
+            GpuStorableDepthHeight_[Index] == Height)
+            return true;
+        if (GpuStorableDepthTexture_[Index])
         {
-            DBC_LOG_ERROR("SDL_CreateGPUTexture(depth[{}]) failed: {}", Index, SDL_GetError());
-            GpuDepthWidth_[Index] = 0;
-            GpuDepthHeight_[Index] = 0;
+            SDL_ReleaseGPUTexture(GpuDevice_, GpuStorableDepthTexture_[Index]);
+            GpuStorableDepthTexture_[Index] = nullptr;
+        }
+        GpuStorableDepthTexture_[Index] =
+            CreateDepthStencilTexture(Width, Height, GpuDepthFormat_, 1, SDL_GPU_SAMPLECOUNT_1, false, false);
+        if (!GpuStorableDepthTexture_[Index])
+        {
+            DBC_LOG_ERROR("SDL_CreateGPUTexture(storable depth[{}]) failed: {}", Index, SDL_GetError());
+            GpuStorableDepthWidth_[Index] = 0;
+            GpuStorableDepthHeight_[Index] = 0;
             return false;
         }
-
-        GpuDepthWidth_[Index] = Width;
-        GpuDepthHeight_[Index] = Height;
+        GpuStorableDepthWidth_[Index] = Width;
+        GpuStorableDepthHeight_[Index] = Height;
         return true;
     }
 
-    [[nodiscard]] bool GraphicsDeviceSystem::EnsureGpuVertexCapacity(Uint32 VertexCount)
+    SDL_GPUTexture* GraphicsDeviceSystem::GpuDepthTextureForPass(int Index, bool NeedsStore) const
+    {
+        if (Index < 0 || Index > 1)
+            return nullptr;
+        if (NeedsStore && Capabilities_.TransientTextures)
+            return GpuStorableDepthTexture_[Index];
+        return GpuDepthTexture_[Index];
+    }
+
+    SDL_GPUTexture* GraphicsDeviceSystem::ResolveDepthTargetForPass(SDL_GPUTexture* Depth, Uint32 Width, Uint32 Height,
+                                                                    bool NeedsStore)
+    {
+        if (!NeedsStore || !Depth)
+            return Depth;
+        // Never allow STORE/LOAD across render passes on a transient (memoryless) depth attachment.
+        for (int Index = 0; Index < 2; ++Index)
+        {
+            if (GpuDepthIsTransient_[Index] && Depth == GpuDepthTexture_[Index])
+            {
+                if (!EnsureGpuDepthTarget(Width, Height, Index, true))
+                    return nullptr;
+                return GpuStorableDepthTexture_[Index];
+            }
+        }
+        return Depth;
+    }
+
+    [[nodiscard]] bool GraphicsDeviceSystem::EnsureGpuVertexBufferBytes(Uint32 TotalBytes)
     {
         if (!GpuDevice_)
-        {
             return false;
-        }
-        if (VertexCount == 0)
-        {
+        if (TotalBytes == 0)
             return true;
-        }
-        if (VertexCount <= GpuVertexCapacity_ && GpuVertexBuffer_ && GpuTransferBuffer_)
-        {
+        if (TotalBytes <= GpuVertexBufferBytes_ && GpuVertexBuffer_ && GpuTransferBuffer_)
             return true;
-        }
 
-        constexpr Uint32 MaximumVertices = std::numeric_limits<Uint32>::max() / sizeof(GpuVertex);
-        if (VertexCount > MaximumVertices)
-        {
-            DBC_LOG_ERROR("GPU vertex buffer exceeds the SDL size limit");
-            return false;
-        }
-        Uint32 NewCapacity = std::max<Uint32>(65536, GpuVertexCapacity_);
-        while (NewCapacity < VertexCount)
-            NewCapacity = NewCapacity > MaximumVertices / 2 ? MaximumVertices : NewCapacity * 2;
+        constexpr Uint32 MinBytes = 65536u * static_cast<Uint32>(sizeof(GpuVertex));
+        Uint32 NewBytes = std::max(MinBytes, GpuVertexBufferBytes_);
+        while (NewBytes < TotalBytes)
+            NewBytes = NewBytes > std::numeric_limits<Uint32>::max() / 2 ? TotalBytes : NewBytes * 2;
 
         if (GpuTransferBuffer_)
         {
@@ -2066,19 +2681,21 @@ namespace dbc
         }
 
         SDL_GPUBufferCreateInfo BufferInfo{};
-        BufferInfo.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
-        BufferInfo.size = NewCapacity * static_cast<Uint32>(sizeof(GpuVertex));
+        BufferInfo.usage = SDL_GPU_BUFFERUSAGE_VERTEX | SDL_GPU_BUFFERUSAGE_INDEX;
+        BufferInfo.size = NewBytes;
         BufferInfo.props = 0;
         GpuVertexBuffer_ = SDL_CreateGPUBuffer(GpuDevice_, &BufferInfo);
         if (!GpuVertexBuffer_)
         {
             DBC_LOG_ERROR("SDL_CreateGPUBuffer failed: {}", SDL_GetError());
+            GpuVertexBufferBytes_ = 0;
+            GpuVertexCapacity_ = 0;
             return false;
         }
 
         SDL_GPUTransferBufferCreateInfo TransferInfo{};
         TransferInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-        TransferInfo.size = BufferInfo.size;
+        TransferInfo.size = NewBytes;
         TransferInfo.props = 0;
         GpuTransferBuffer_ = SDL_CreateGPUTransferBuffer(GpuDevice_, &TransferInfo);
         if (!GpuTransferBuffer_)
@@ -2086,15 +2703,139 @@ namespace dbc
             DBC_LOG_ERROR("SDL_CreateGPUTransferBuffer failed: {}", SDL_GetError());
             SDL_ReleaseGPUBuffer(GpuDevice_, GpuVertexBuffer_);
             GpuVertexBuffer_ = nullptr;
+            GpuVertexBufferBytes_ = 0;
+            GpuVertexCapacity_ = 0;
             return false;
         }
 
-        GpuVertexCapacity_ = NewCapacity;
+        GpuVertexBufferBytes_ = NewBytes;
+        GpuVertexCapacity_ = NewBytes / static_cast<Uint32>(sizeof(GpuVertex));
+        return true;
+    }
+
+    [[nodiscard]] bool GraphicsDeviceSystem::EnsureGpuVertexCapacity(Uint32 VertexCount)
+    {
+        if (VertexCount == 0)
+            return GpuDevice_ != nullptr;
+        constexpr Uint32 MaximumVertices = std::numeric_limits<Uint32>::max() / sizeof(GpuVertex);
+        if (VertexCount > MaximumVertices)
+        {
+            DBC_LOG_ERROR("GPU vertex buffer exceeds the SDL size limit");
+            return false;
+        }
+        return EnsureGpuVertexBufferBytes(VertexCount * static_cast<Uint32>(sizeof(GpuVertex)));
+    }
+
+    [[nodiscard]] bool GraphicsDeviceSystem::BeginDynamicUpload(Uint32 TotalBytes, bool ManagedFrame,
+                                                                DynamicBufferSlice& OutSlice)
+    {
+        OutSlice = {};
+        if (!GpuDevice_ || TotalBytes == 0)
+            return TotalBytes == 0;
+
+        if (ManagedFrame && Capabilities_.PersistentMappedBuffers)
+        {
+            const Uint32 Slot = NextDynamicSlot_;
+            NextDynamicSlot_ = (NextDynamicSlot_ + 1) % TimingSlots;
+            WaitForDynamicSlot(static_cast<int>(Slot));
+            if (!DynamicBuffers_[Slot] || DynamicCapacities_[Slot] < TotalBytes)
+            {
+                const Uint32 OldCapacity = DynamicCapacities_[Slot];
+                if (DynamicBuffers_[Slot])
+                {
+                    SDL_ReleaseGPUBuffer(GpuDevice_, DynamicBuffers_[Slot]);
+                    DynamicBuffers_[Slot] = nullptr;
+                    DynamicMapped_[Slot] = nullptr;
+                    DynamicCapacities_[Slot] = 0;
+                }
+                constexpr Uint32 MinBytes = 256u * 1024u;
+                Uint32 NewBytes = std::max(MinBytes, OldCapacity);
+                while (NewBytes < TotalBytes)
+                    NewBytes = NewBytes > std::numeric_limits<Uint32>::max() / 2 ? TotalBytes : NewBytes * 2;
+                const SDL_PropertiesID Props = SDL_CreateProperties();
+                if (Props != 0 &&
+                    SDL_SetBooleanProperty(Props, SDL_PROP_GPU_BUFFER_CREATE_PERSISTENT_MAP_BOOLEAN, true))
+                {
+                    SDL_GPUBufferCreateInfo Info{};
+                    Info.usage = SDL_GPU_BUFFERUSAGE_VERTEX | SDL_GPU_BUFFERUSAGE_INDEX;
+                    Info.size = NewBytes;
+                    Info.props = Props;
+                    DynamicBuffers_[Slot] = SDL_CreateGPUBuffer(GpuDevice_, &Info);
+                    if (DynamicBuffers_[Slot])
+                    {
+                        DynamicMapped_[Slot] =
+                            static_cast<std::byte*>(SDL_GetGPUBufferMappedPointer(GpuDevice_, DynamicBuffers_[Slot]));
+                        if (DynamicMapped_[Slot])
+                        {
+                            DynamicCapacities_[Slot] = NewBytes;
+                        }
+                        else
+                        {
+                            SDL_ReleaseGPUBuffer(GpuDevice_, DynamicBuffers_[Slot]);
+                            DynamicBuffers_[Slot] = nullptr;
+                        }
+                    }
+                }
+                if (Props != 0)
+                    SDL_DestroyProperties(Props);
+            }
+            if (DynamicBuffers_[Slot] && DynamicMapped_[Slot])
+            {
+                ActiveDynamicSlot_ = static_cast<int>(Slot);
+                OutSlice = {DynamicBuffers_[Slot], 0, DynamicMapped_[Slot], true};
+                return true;
+            }
+            // Fall back transparently if persistent allocation failed.
+            Capabilities_.PersistentMappedBuffers = false;
+        }
+
+        if (!EnsureGpuVertexBufferBytes(TotalBytes))
+            return false;
+        auto* Mapped = static_cast<std::byte*>(SDL_MapGPUTransferBuffer(GpuDevice_, GpuTransferBuffer_, true));
+        if (!Mapped)
+            return false;
+        OutSlice = {GpuVertexBuffer_, 0, Mapped, false};
+        return true;
+    }
+
+    void GraphicsDeviceSystem::UnmapDynamicUpload(DynamicBufferSlice& Slice)
+    {
+        if (!GpuDevice_ || Slice.Persistent || Slice.Unmapped || !GpuTransferBuffer_)
+            return;
+        SDL_UnmapGPUTransferBuffer(GpuDevice_, GpuTransferBuffer_);
+        Slice.Unmapped = true;
+    }
+
+    [[nodiscard]] bool GraphicsDeviceSystem::FinishDynamicUpload(const DynamicBufferSlice& Slice, Uint32 WrittenBytes,
+                                                                 SDL_GPUCommandBuffer* Cmd,
+                                                                 SDL_GPUCopyPass* ExistingCopyPass)
+    {
+        if (!GpuDevice_ || WrittenBytes == 0)
+            return true;
+        if (Slice.Persistent)
+            return SDL_FlushGPUBufferRange(GpuDevice_, Slice.Buffer, Slice.Offset, WrittenBytes);
+        if (!Slice.Unmapped)
+            SDL_UnmapGPUTransferBuffer(GpuDevice_, GpuTransferBuffer_);
+        if (!Cmd)
+            return false;
+        SDL_GPUCopyPass* Copy = ExistingCopyPass ? ExistingCopyPass : SDL_BeginGPUCopyPass(Cmd);
+        if (!Copy)
+            return false;
+        const SDL_GPUTransferBufferLocation Source{GpuTransferBuffer_, 0};
+        const SDL_GPUBufferRegion Destination{Slice.Buffer, Slice.Offset, WrittenBytes};
+        SDL_UploadToGPUBuffer(Copy, &Source, &Destination, true);
+        if (!ExistingCopyPass)
+            SDL_EndGPUCopyPass(Copy);
         return true;
     }
 
     void GraphicsDeviceSystem::DestroyGpuBackend()
     {
+        if (GpuDevice_)
+        {
+            SDL_WaitForGPUIdle(GpuDevice_);
+            SavePipelineCache();
+        }
         ReleaseGpuPipelineResources();
         if (WhiteGpuTexture_ && GpuDevice_)
         {
@@ -2125,10 +2866,14 @@ namespace dbc
             SDL_DestroyGPUDevice(GpuDevice_);
             GpuDevice_ = nullptr;
         }
+        Capabilities_ = {};
+        LastSavedPipelineCacheSize_ = 0;
     }
 
     void GraphicsDeviceSystem::SetDrawColorInt(int Packed)
     {
+        if (!Renderer_)
+            return;
         const Uint8 R = static_cast<Uint8>((Packed >> 16) & 0xFF);
         const Uint8 G = static_cast<Uint8>((Packed >> 8) & 0xFF);
         const Uint8 B = static_cast<Uint8>(Packed & 0xFF);
@@ -2227,13 +2972,14 @@ namespace dbc
 
     void GraphicsDeviceSystem::ReleaseEffectPipelines(EffectResource& Effect)
     {
-        // SDL defers pipeline destruction until recorded GPU uses have completed.
         for (auto& [Name, Technique] : Effect.Techniques)
         {
             (void)Name;
             if (!GpuDevice_)
             {
                 Technique.Pipelines.fill(nullptr);
+                Technique.VertexShader = nullptr;
+                Technique.FragmentShader = nullptr;
                 continue;
             }
             for (SDL_GPUGraphicsPipeline*& Pipeline : Technique.Pipelines)
@@ -2244,25 +2990,27 @@ namespace dbc
                     Pipeline = nullptr;
                 }
             }
+            if (Technique.VertexShader)
+            {
+                SDL_ReleaseGPUShader(GpuDevice_, Technique.VertexShader);
+                Technique.VertexShader = nullptr;
+            }
+            if (Technique.FragmentShader)
+            {
+                SDL_ReleaseGPUShader(GpuDevice_, Technique.FragmentShader);
+                Technique.FragmentShader = nullptr;
+            }
         }
     }
 
     void GraphicsDeviceSystem::ReleaseGpuPipelineResources()
     {
+        ReleaseTimingResources();
+        ReleaseDynamicBuffers();
         for (auto& [EffectId, Effect] : Effects_)
         {
             (void)EffectId;
             ReleaseEffectPipelines(Effect);
-        }
-        if (GpuCaptureSdlTexture_)
-        {
-            SDL_DestroyTexture(GpuCaptureSdlTexture_);
-            GpuCaptureSdlTexture_ = nullptr;
-        }
-        if (GpuFinalColorSdlTexture_)
-        {
-            SDL_DestroyTexture(GpuFinalColorSdlTexture_);
-            GpuFinalColorSdlTexture_ = nullptr;
         }
         if (GpuCaptureTexture_)
         {
@@ -2284,8 +3032,16 @@ namespace dbc
                 SDL_ReleaseGPUTexture(GpuDevice_, GpuDepthTexture_[I]);
                 GpuDepthTexture_[I] = nullptr;
             }
+            if (GpuStorableDepthTexture_[I])
+            {
+                SDL_ReleaseGPUTexture(GpuDevice_, GpuStorableDepthTexture_[I]);
+                GpuStorableDepthTexture_[I] = nullptr;
+            }
             GpuDepthWidth_[I] = 0;
             GpuDepthHeight_[I] = 0;
+            GpuDepthIsTransient_[I] = false;
+            GpuStorableDepthWidth_[I] = 0;
+            GpuStorableDepthHeight_[I] = 0;
         }
         GpuColorFormat_ = SDL_GPU_TEXTUREFORMAT_INVALID;
         GpuDepthFormat_ = SDL_GPU_TEXTUREFORMAT_INVALID;
@@ -2318,94 +3074,35 @@ namespace dbc
                 Sampler = nullptr;
             }
         }
-        for (SDL_GPUGraphicsPipeline** Wire : {&GpuPipelineWireframe_, &GpuPipelineAlphaWriteWireframe_,
-                                               &GpuPipelineTransparentWireframe_, &GpuPipelineAdditiveWireframe_})
+        if (FinalColorTransferPipeline_ && GpuDevice_)
+            SDL_ReleaseGPUGraphicsPipeline(GpuDevice_, FinalColorTransferPipeline_);
+        FinalColorTransferPipeline_ = nullptr;
+        if (GpuDevice_)
         {
-            if (*Wire)
+            for (const auto& [Key, Pipeline] : Pipelines_)
             {
-                SDL_ReleaseGPUGraphicsPipeline(GpuDevice_, *Wire);
-                *Wire = nullptr;
+                (void)Key;
+                if (Pipeline)
+                    SDL_ReleaseGPUGraphicsPipeline(GpuDevice_, Pipeline);
+            }
+            for (SDL_GPUShader*& Shader : EngineShaders_)
+            {
+                if (Shader)
+                {
+                    SDL_ReleaseGPUShader(GpuDevice_, Shader);
+                    Shader = nullptr;
+                }
             }
         }
-        if (GpuReflectionMaskPipeline_)
-        {
-            SDL_ReleaseGPUGraphicsPipeline(GpuDevice_, GpuReflectionMaskPipeline_);
-            GpuReflectionMaskPipeline_ = nullptr;
-        }
-        for (SDL_GPUGraphicsPipeline** Pipeline : {&GpuShadowDepthPipeline_, &GpuShadowNearCapPipeline_,
-                                                   &GpuShadowVolumePipeline_, &GpuShadowOverlayPipeline_})
-        {
-            if (*Pipeline)
-            {
-                SDL_ReleaseGPUGraphicsPipeline(GpuDevice_, *Pipeline);
-                *Pipeline = nullptr;
-            }
-        }
-        for (SDL_GPUGraphicsPipeline*& Pipeline : GpuSurfaceGhostPipelines_)
-        {
-            if (Pipeline)
-            {
-                SDL_ReleaseGPUGraphicsPipeline(GpuDevice_, Pipeline);
-                Pipeline = nullptr;
-            }
-        }
-        for (SDL_GPUGraphicsPipeline*& Pipeline : GpuSurfaceDepthPipelines_)
-        {
-            if (Pipeline)
-            {
-                SDL_ReleaseGPUGraphicsPipeline(GpuDevice_, Pipeline);
-                Pipeline = nullptr;
-            }
-        }
-        for (SDL_GPUGraphicsPipeline*& Pipeline : GpuSurfaceOpaqueNoDepthPipelines_)
-        {
-            if (Pipeline)
-            {
-                SDL_ReleaseGPUGraphicsPipeline(GpuDevice_, Pipeline);
-                Pipeline = nullptr;
-            }
-        }
-        for (SDL_GPUGraphicsPipeline*& Pipeline : GpuTerrainPipelines_)
-        {
-            if (Pipeline)
-            {
-                SDL_ReleaseGPUGraphicsPipeline(GpuDevice_, Pipeline);
-                Pipeline = nullptr;
-            }
-        }
-        for (SDL_GPUGraphicsPipeline*& Pipeline : GpuMeshPipelines_)
-        {
-            if (Pipeline)
-            {
-                SDL_ReleaseGPUGraphicsPipeline(GpuDevice_, Pipeline);
-                Pipeline = nullptr;
-            }
-        }
-        if (GpuPipeline_)
-        {
-            SDL_ReleaseGPUGraphicsPipeline(GpuDevice_, GpuPipeline_);
-            GpuPipeline_ = nullptr;
-        }
-        if (GpuPipelineAlphaWrite_)
-        {
-            SDL_ReleaseGPUGraphicsPipeline(GpuDevice_, GpuPipelineAlphaWrite_);
-            GpuPipelineAlphaWrite_ = nullptr;
-        }
-        if (GpuPipelineTransparent_)
-        {
-            SDL_ReleaseGPUGraphicsPipeline(GpuDevice_, GpuPipelineTransparent_);
-            GpuPipelineTransparent_ = nullptr;
-        }
-        if (GpuPipelineAdditive_)
-        {
-            SDL_ReleaseGPUGraphicsPipeline(GpuDevice_, GpuPipelineAdditive_);
-            GpuPipelineAdditive_ = nullptr;
-        }
+        Pipelines_.clear();
+        EngineShaders_.fill(nullptr);
+        GpuPipeline_ = nullptr;
+        GpuVertexBufferBytes_ = 0;
         GpuVertexCapacity_ = 0;
     }
 
     // -----------------------------------------------------------------------
-    // Mutable accessors
+    // Convenience pipeline & mutable accessors
     // -----------------------------------------------------------------------
 
     SDL_Renderer*& GraphicsDeviceSystem::Renderer()
@@ -2423,39 +3120,39 @@ namespace dbc
         return GpuPipeline_;
     }
 
-    SDL_GPUGraphicsPipeline*& GraphicsDeviceSystem::GpuPipelineAlphaWrite()
+    SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::GpuPipelineAlphaWrite()
     {
-        return GpuPipelineAlphaWrite_;
+        return SurfacePipeline(false, true, false, false, true, true, false);
     }
 
-    SDL_GPUGraphicsPipeline*& GraphicsDeviceSystem::GpuPipelineTransparent()
+    SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::GpuPipelineTransparent()
     {
-        return GpuPipelineTransparent_;
+        return SurfacePipeline(true, false, false, false, true, false, false);
     }
 
-    SDL_GPUGraphicsPipeline*& GraphicsDeviceSystem::GpuPipelineAdditive()
+    SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::GpuPipelineAdditive()
     {
-        return GpuPipelineAdditive_;
+        return SurfacePipeline(false, false, true, false, true, false, false);
     }
 
-    SDL_GPUGraphicsPipeline*& GraphicsDeviceSystem::GpuPipelineWireframe()
+    SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::GpuPipelineWireframe()
     {
-        return GpuPipelineWireframe_;
+        return SurfacePipeline(false, false, false, true, true, true, false);
     }
 
-    SDL_GPUGraphicsPipeline*& GraphicsDeviceSystem::GpuPipelineAlphaWriteWireframe()
+    SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::GpuPipelineAlphaWriteWireframe()
     {
-        return GpuPipelineAlphaWriteWireframe_;
+        return SurfacePipeline(false, true, false, true, true, true, false);
     }
 
-    SDL_GPUGraphicsPipeline*& GraphicsDeviceSystem::GpuPipelineTransparentWireframe()
+    SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::GpuPipelineTransparentWireframe()
     {
-        return GpuPipelineTransparentWireframe_;
+        return SurfacePipeline(true, false, false, true, true, false, false);
     }
 
-    SDL_GPUGraphicsPipeline*& GraphicsDeviceSystem::GpuPipelineAdditiveWireframe()
+    SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::GpuPipelineAdditiveWireframe()
     {
-        return GpuPipelineAdditiveWireframe_;
+        return SurfacePipeline(false, false, true, true, true, false, false);
     }
 
     SDL_GPUSampler*& GraphicsDeviceSystem::GpuSampler()
@@ -2469,30 +3166,124 @@ namespace dbc
     }
 
     SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::SurfaceGhostPipeline(int Mode, bool Wireframe, bool DepthWrite,
-                                                                        bool DepthTest, bool StencilTest) const
+                                                                        bool DepthTest, bool StencilTest)
     {
         if (Mode < 0 || Mode > 4)
             return nullptr;
-        const size_t Index = static_cast<size_t>(Mode * 8 + (DepthTest ? 4 : 0) + (DepthWrite ? 2 : 0) +
-                                                 (Wireframe ? 1 : 0) + (StencilTest ? 40 : 0));
-        return GpuSurfaceGhostPipelines_[Index];
+        PipelineKey Key{};
+        Key.Shader = PipelineShader::TriFull;
+        Key.Blend = static_cast<PipelineBlend>(static_cast<int>(PipelineBlend::Ghost0) + Mode);
+        Key.Stencil = StencilTest ? PipelineStencilMode::ReflectionTest : PipelineStencilMode::None;
+        Key.Wireframe = Wireframe;
+        Key.DepthTest = DepthTest;
+        Key.DepthWrite = DepthWrite;
+        return GetPipeline(Key);
     }
 
-    SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::SurfaceOpaquePipeline(bool Wireframe, bool DepthWrite) const
+    SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::SurfaceOpaquePipeline(bool Wireframe, bool DepthWrite)
     {
-        if (DepthWrite)
-            return Wireframe ? GpuPipelineWireframe_ : GpuPipeline_;
-        return GpuSurfaceOpaqueNoDepthPipelines_[Wireframe ? 1u : 0u];
+        return SurfacePipeline(false, false, false, Wireframe, true, DepthWrite, false);
     }
 
     SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::SurfacePipeline(bool Transparent, bool AlphaDepthWrite,
                                                                    bool Additive, bool Wireframe, bool DepthTest,
-                                                                   bool DepthWrite, bool StencilTest) const
+                                                                   bool DepthWrite, bool StencilTest)
     {
-        const int Blend = Additive ? 2 : ((Transparent || AlphaDepthWrite) ? 1 : 0);
-        const size_t Index = static_cast<size_t>(Blend + (Wireframe ? 3 : 0) + (DepthWrite ? 6 : 0) +
-                                                 (DepthTest ? 12 : 0) + (StencilTest ? 24 : 0));
-        return GpuSurfaceDepthPipelines_[Index];
+        PipelineKey Key{};
+        Key.Shader = PipelineShader::TriFull;
+        Key.Blend = Additive ? PipelineBlend::Additive
+                             : ((Transparent || AlphaDepthWrite) ? PipelineBlend::Alpha : PipelineBlend::Opaque);
+        Key.Stencil = StencilTest ? PipelineStencilMode::ReflectionTest : PipelineStencilMode::None;
+        Key.Wireframe = Wireframe;
+        Key.DepthTest = DepthTest;
+        Key.DepthWrite = DepthWrite;
+        return GetPipeline(Key);
+    }
+
+    SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::TerrainPipeline(bool Wireframe, bool Simple, bool OpaqueNoDiscard)
+    {
+        PipelineKey Key{};
+        Key.Shader = Simple ? PipelineShader::TerrainSimpleOpaque
+                            : (OpaqueNoDiscard ? PipelineShader::TerrainOpaque : PipelineShader::TerrainFull);
+        Key.Blend = PipelineBlend::Opaque;
+        Key.CullBack = true;
+        Key.Wireframe = Wireframe;
+        return GetPipeline(Key);
+    }
+
+    SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::TerrainDepthPipeline()
+    {
+        PipelineKey Key{};
+        Key.Shader = PipelineShader::TerrainDepth;
+        Key.Blend = PipelineBlend::ColorWriteOff;
+        Key.CullBack = true;
+        return GetPipeline(Key);
+    }
+
+    SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::MeshPipeline(bool Cull, bool Wireframe, bool Simple,
+                                                                bool OpaqueNoDiscard)
+    {
+        PipelineKey Key{};
+        if (Simple)
+            Key.Shader = OpaqueNoDiscard ? PipelineShader::MeshSimpleOpaque : PipelineShader::MeshSimple;
+        else
+            Key.Shader = OpaqueNoDiscard ? PipelineShader::MeshOpaque : PipelineShader::MeshFull;
+        Key.Blend = PipelineBlend::Opaque;
+        Key.CullBack = Cull;
+        Key.ClockwiseFront = true;
+        Key.Wireframe = Wireframe;
+        return GetPipeline(Key);
+    }
+
+    SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::ReflectionMaskPipeline()
+    {
+        PipelineKey Key{};
+        Key.Shader = PipelineShader::TriFull;
+        Key.Blend = PipelineBlend::ColorWriteOff;
+        Key.Stencil = PipelineStencilMode::ReflectionWrite;
+        Key.DepthWrite = false;
+        return GetPipeline(Key);
+    }
+
+    SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::ShadowDepthPipeline()
+    {
+        PipelineKey Key{};
+        Key.Shader = PipelineShader::ShadowDepth;
+        Key.Blend = PipelineBlend::ColorWriteOff;
+        return GetPipeline(Key);
+    }
+
+    SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::ShadowNearCapPipeline()
+    {
+        PipelineKey Key{};
+        Key.Shader = PipelineShader::ShadowNearCap;
+        Key.Blend = PipelineBlend::ColorWriteOff;
+        Key.Stencil = PipelineStencilMode::ShadowVolumeCount;
+        Key.DepthWrite = false;
+        Key.DepthClip = false;
+        return GetPipeline(Key);
+    }
+
+    SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::ShadowVolumePipeline()
+    {
+        PipelineKey Key{};
+        Key.Shader = PipelineShader::ShadowVolume;
+        Key.Blend = PipelineBlend::ColorWriteOff;
+        Key.Stencil = PipelineStencilMode::ShadowVolumeCount;
+        Key.DepthWrite = false;
+        Key.DepthClip = false;
+        return GetPipeline(Key);
+    }
+
+    SDL_GPUGraphicsPipeline* GraphicsDeviceSystem::ShadowOverlayPipeline()
+    {
+        PipelineKey Key{};
+        Key.Shader = PipelineShader::TriSimple;
+        Key.Blend = PipelineBlend::Alpha;
+        Key.Stencil = PipelineStencilMode::ShadowOverlayTest;
+        Key.DepthTest = false;
+        Key.DepthWrite = false;
+        return GetPipeline(Key);
     }
 
     SDL_GPUSampler* GraphicsDeviceSystem::SurfaceSampler(int AddressMode, bool Filter, int MipMode) const

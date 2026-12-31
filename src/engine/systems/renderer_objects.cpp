@@ -60,6 +60,7 @@ namespace dbc
         SDL_GPUTexture* CubeGpuTexture = nullptr;
         bool BlendTransparent = false;
         bool BlendAdditive = false;
+        bool OpaqueAlpha = false;
         SDL_FColor Color{};
         bool UsesVertexAlpha = false;
         SurfaceStyle Style{};
@@ -83,6 +84,7 @@ namespace dbc
         if (const auto StageZero = MeshValue.TextureStageImageIds.find(0);
             StageZero != MeshValue.TextureStageImageIds.end())
             TextureImageId = StageZero->second;
+        bool TexturesOpaque = true;
         if (TextureImageId != 0)
         {
             Image* TexImg = K.ImageStoreRef().GetImage(TextureImageId);
@@ -91,6 +93,8 @@ namespace dbc
                 Surface.Texture =
                     Object.TransparentBlack ? K.ImageStoreRef().EnsureBlackKeyTexture(*TexImg) : TexImg->Texture;
                 Surface.GpuTexture = dbc::ImageGpuTexture(K, *TexImg, Object.TransparentBlack);
+                if (TexImg->HasAlpha)
+                    TexturesOpaque = false;
                 // transparent_black textures have alpha=0 for black pixels.
                 // The fragment shader discards fragments with alpha <= 0.001,
                 // so these objects stay in the OPAQUE pass (depth write ON):
@@ -110,8 +114,12 @@ namespace dbc
                 StageImage != MeshValue.TextureStageImageIds.end())
             {
                 if (Image* AuxiliaryImage = K.ImageStoreRef().GetImage(StageImage->second))
+                {
                     Surface.AuxiliaryGpuTextures[static_cast<std::size_t>(Stage - 1)] =
                         dbc::ImageGpuTexture(K, *AuxiliaryImage, false);
+                    if (AuxiliaryImage->HasAlpha)
+                        TexturesOpaque = false;
+                }
             }
         }
         // Ghost mode 0 = additive blending, mode 1 = alpha blending.
@@ -156,6 +164,18 @@ namespace dbc
                 Style.CubeLevels = static_cast<float>(Object.CubeLevels);
         }
         Surface.StyleHash = SurfaceStyleHash(Surface.Style);
+        bool SafeAlphaStages = true;
+        for (std::size_t Stage = 0; Stage < Surface.Style.TextureBlendModes.size(); ++Stage)
+        {
+            if (Surface.Style.TextureBlendModes[Stage] == 10 || Surface.Style.TextureCubeModes[Stage])
+            {
+                SafeAlphaStages = false;
+                break;
+            }
+        }
+        Surface.OpaqueAlpha = TexturesOpaque && SafeAlphaStages && !Object.TransparentBlack &&
+                              !Surface.BlendTransparent && !Surface.BlendAdditive && !Surface.UsesVertexAlpha &&
+                              Surface.Style.AlphaTestThreshold <= 0.0f && Surface.Style.AlphaOverride < 0.0f;
         for (int Stage = 0; Stage < 8; ++Stage)
         {
             const auto Index = static_cast<std::size_t>(Stage);
@@ -265,8 +285,9 @@ namespace dbc
     // Records a mesh that the vertex shader draws from its GPU buffers exactly as the CPU path would: one opaque
     // material and no per-vertex work that depends on the view or the frame (stage coordinates, built-in effects,
     // skinning). False leaves the mesh to the CPU path.
-    [[nodiscard]] bool AppendGpuMeshDraw(EngineKernel& K, const Object3D& Object, const Mesh& MeshValue,
-                                         const MeshWorldTransform& ToWorld, std::vector<GpuMeshDraw>& Draws)
+    [[nodiscard]] bool AppendGpuMeshDraw(EngineKernel& K, int ObjectId, std::size_t MeshIndex, const Object3D& Object,
+                                         const Mesh& MeshValue, const MeshWorldTransform& ToWorld,
+                                         std::vector<GpuMeshDraw>& Draws)
     {
         const MeshGeometry& Geometry = MeshValue.DrawGeometry();
         const std::size_t VertexCount = Geometry.Vertices.size();
@@ -307,6 +328,9 @@ namespace dbc
 
         GpuMeshDraw Draw;
         Draw.Geometry = MeshValue.SharedDrawGeometry();
+        Draw.SpaceWarpKey = (static_cast<uint64_t>(static_cast<uint32_t>(ObjectId)) << 32) |
+                            static_cast<uint64_t>(MeshIndex);
+        Draw.OpaqueAlpha = Surface.OpaqueAlpha;
         GpuMeshInstance& Instance = Draw.Instance;
         const glm::mat3 Normal =
             FaceNormals ? glm::transpose(glm::inverse(glm::mat3(World))) * (Determinant < 0.0f ? -1.0f : 1.0f)
@@ -374,6 +398,9 @@ namespace dbc
         // Per-vertex scratch, reused from mesh to mesh.
         std::vector<Vec3> WorldPositions;
         std::vector<Vec3> ViewPositions;
+        std::vector<Vec3> SkinnedPositions;
+        std::vector<Vec3> SkinnedNormals;
+        std::vector<uint8_t> SkinnedVertices;
         std::vector<ObjectCorner> Corners;
         std::vector<uint8_t> CornerReady;
 
@@ -488,8 +515,9 @@ namespace dbc
                                                 std::tan(glm::radians(Object.ViewFov) * 0.5f)
                                           : 1.0f;
                 const std::size_t FirstTriangle = WorldTris.size();
-                for (const Mesh& MeshValue : Object.Meshes)
+                for (std::size_t MeshIndex = 0; MeshIndex < Object.Meshes.size(); ++MeshIndex)
                 {
+                    const Mesh& MeshValue = Object.Meshes[MeshIndex];
                     if (!MeshValue.Visible || MeshValue.Excluded)
                     {
                         continue;
@@ -517,12 +545,10 @@ namespace dbc
                     const std::vector<aiMatrix4x4> BonePalette = BuildBonePalette(Object, MeshValue, NodeGlobals);
                     const MeshWorldTransform ToWorld(K, Object, MeshValue, MeshTransform);
                     if (GpuObject && BonePalette.empty() &&
-                        AppendGpuMeshDraw(K, Object, MeshValue, ToWorld, Scene->MeshDraws))
+                        AppendGpuMeshDraw(K, Id, MeshIndex, Object, MeshValue, ToWorld, Scene->MeshDraws))
                         continue;
                     const MeshGeometry& Geometry = MeshValue.DrawGeometry();
-                    std::vector<Vec3> SkinnedPositions;
-                    std::vector<Vec3> SkinnedNormals;
-                    std::vector<uint8_t> SkinnedVertices;
+                    SkinnedVertices.clear();
                     if (!BonePalette.empty())
                     {
                         // Only the vertices SkinMeshVertex accepts are read from these.
@@ -721,9 +747,20 @@ namespace dbc
                             const float Cx = (W0.X + W1.X + W2.X) / 3.0f;
                             const float Cy = (W0.Y + W1.Y + W2.Y) / 3.0f;
                             const float Cz = (W0.Z + W1.Z + W2.Z) / 3.0f;
-                            const Vec3 ToCam{EyePoint.X - Cx, EyePoint.Y - Cy, EyePoint.Z - Cz};
-                            const float Facing = Vec3Dot(FaceNormal, ToCam);
-                            if (Facing <= 0.0f)
+                            bool Culled = false;
+                            if (View.StereoEyePositions && !Object.LockToScreen)
+                            {
+                                const auto& Eyes = *View.StereoEyePositions;
+                                const Vec3 ToLeft{Eyes[0].x - Cx, Eyes[0].y - Cy, Eyes[0].z - Cz};
+                                const Vec3 ToRight{Eyes[1].x - Cx, Eyes[1].y - Cy, Eyes[1].z - Cz};
+                                Culled = Vec3Dot(FaceNormal, ToLeft) <= 0.0f && Vec3Dot(FaceNormal, ToRight) <= 0.0f;
+                            }
+                            else
+                            {
+                                const Vec3 ToCam{EyePoint.X - Cx, EyePoint.Y - Cy, EyePoint.Z - Cz};
+                                Culled = Vec3Dot(FaceNormal, ToCam) <= 0.0f;
+                            }
+                            if (Culled)
                             {
                                 continue;
                             }
@@ -800,6 +837,9 @@ namespace dbc
                             Tri.Transparent = AlphaPhase == 2 || (AlphaPhase < 0 && AutomaticTransparency);
                             Tri.AlphaDepthWrite = AlphaPhase == 1;
                             Tri.Additive = Surface->BlendAdditive;
+                            Tri.OpaqueAlpha = Surface->OpaqueAlpha && !Tri.Transparent && !Tri.AlphaDepthWrite &&
+                                              !Tri.Additive && C0.Color.a >= 0.999f && C1.Color.a >= 0.999f &&
+                                              C2.Color.a >= 0.999f;
                             Tri.VeryEarly = VeryEarly;
                             Tri.Is2d = true;
                             Tri.DepthTest = Object.DepthTest;
@@ -864,13 +904,15 @@ namespace dbc
                                                : 0.0f;
                         const auto Biased = [&](const Vec3& Point)
                         { return Bias != 0.0f ? DepthBiasedPoint(Point, Bias, View.Projection) : Point; };
+                        const bool TriOpaqueAlpha = Surface->OpaqueAlpha && C0.Color.a >= 0.999f &&
+                                                    C1.Color.a >= 0.999f && C2.Color.a >= 0.999f;
                         dbc::AppendClippedViewTriangle(
                             K, ViewCorner(Biased(V0), C0, ShaderDirection0),
                             ViewCorner(Biased(V1), C1, ShaderDirection1), ViewCorner(Biased(V2), C2, ShaderDirection2),
                             Surface->GpuTexture, Surface->BlendTransparent, WorldTris, Surface->BlendAdditive,
                             Surface->Style, AlphaPhase, VeryEarly, DepthBias, -1, 0, Object.DepthWrite,
                             Object.DepthTest, Surface->AuxiliaryGpuTextures, Surface->CubeGpuTexture,
-                            Surface->StyleHash);
+                            Surface->StyleHash, TriOpaqueAlpha);
                     }
                 }
                 if (const ObjectDrawOrder Order = K.Objects().GlobalObjectDrawOrder(); Order != ObjectDrawOrder::Depth)

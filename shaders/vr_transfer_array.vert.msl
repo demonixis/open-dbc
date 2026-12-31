@@ -1,0 +1,25 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct type_TransferArray
+{
+    float4 GainAndDestinationSrgb;
+    float4 ViewportOriginAndInvSize;
+    float4 UvMinAndSize;
+    float4 SourceSrgbLayerOpaque;
+};
+
+struct VSMain_out
+{
+    float4 gl_Position [[position]];
+};
+
+vertex VSMain_out VSMain(uint gl_VertexIndex [[vertex_id]])
+{
+    VSMain_out out = {};
+    out.gl_Position = float4((float((gl_VertexIndex << 1u) & 2u) * 2.0) - 1.0, 1.0 - (float(gl_VertexIndex & 2u) * 2.0), 0.0, 1.0);
+    return out;
+}
+

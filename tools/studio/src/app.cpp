@@ -465,13 +465,58 @@ namespace dbc::studio
         SDL_SetWindowPosition(Window_, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 
         // No DXIL: the Scene view ships SPIR-V and MSL only, so Windows uses Vulkan.
-        Gpu_ = SDL_CreateGPUDevice(
-            SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_MSL | SDL_GPU_SHADERFORMAT_METALLIB, false, nullptr);
+        std::vector<std::byte> PipelineCache;
+        if (char* Pref = SDL_GetPrefPath("OpenDBC", "cache"))
+        {
+            const std::string CachePath = std::string(Pref) + "studio_vulkan_pipeline_cache.bin";
+            SDL_free(Pref);
+            std::size_t Size = 0;
+            if (void* Raw = SDL_LoadFile(CachePath.c_str(), &Size))
+            {
+                constexpr std::size_t KMaxCacheBytes = 64u * 1024u * 1024u;
+                if (Size > 0 && Size <= KMaxCacheBytes)
+                {
+                    const auto* Begin = static_cast<const std::byte*>(Raw);
+                    PipelineCache.assign(Begin, Begin + Size);
+                }
+                SDL_free(Raw);
+            }
+        }
+        const SDL_PropertiesID GpuProps = SDL_CreateProperties();
+        if (GpuProps != 0)
+        {
+            bool Configured =
+                SDL_SetBooleanProperty(GpuProps, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true) &&
+                SDL_SetBooleanProperty(GpuProps, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true) &&
+                SDL_SetBooleanProperty(GpuProps, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_METALLIB_BOOLEAN, true) &&
+                SDL_SetBooleanProperty(GpuProps, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, false) &&
+                SDL_SetBooleanProperty(GpuProps, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_BINDLESS_BOOLEAN, false) &&
+                SDL_SetBooleanProperty(GpuProps, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_RAYTRACING_BOOLEAN, false);
+            if (Configured && !PipelineCache.empty())
+            {
+                Configured = SDL_SetPointerProperty(GpuProps, SDL_PROP_GPU_DEVICE_CREATE_PIPELINE_CACHE_DATA_POINTER,
+                                                    PipelineCache.data()) &&
+                             SDL_SetNumberProperty(GpuProps, SDL_PROP_GPU_DEVICE_CREATE_PIPELINE_CACHE_SIZE_NUMBER,
+                                                   static_cast<Sint64>(PipelineCache.size()));
+            }
+            if (Configured)
+            {
+                Gpu_ = SDL_CreateGPUDeviceWithProperties(GpuProps);
+            }
+            SDL_DestroyProperties(GpuProps);
+        }
         if (Gpu_ == nullptr)
         {
-            DBC_LOG_ERROR("SDL_CreateGPUDevice: {}", SDL_GetError());
+            DBC_LOG_ERROR("SDL_CreateGPUDeviceWithProperties: {}", SDL_GetError());
             return false;
         }
+
+#if !defined(SDL_PLATFORM_ANDROID) && !defined(SDL_PLATFORM_IOS) && !defined(SDL_PLATFORM_TVOS)
+        if (!SDL_SetGPUAllowedFramesInFlight(Gpu_, 3))
+        {
+            DBC_LOG_WARN("SDL_SetGPUAllowedFramesInFlight(3): {}", SDL_GetError());
+        }
+#endif
 
         if (!SDL_ClaimWindowForGPUDevice(Gpu_, Window_))
         {
@@ -602,6 +647,31 @@ namespace dbc::studio
         }
         if (Gpu_ != nullptr)
         {
+            const SDL_PropertiesID Props = SDL_GetGPUDeviceProperties(Gpu_);
+            if (Props != 0 &&
+                SDL_GetBooleanProperty(Props, SDL_PROP_GPU_DEVICE_CAP_PIPELINE_CACHE_BOOLEAN, false))
+            {
+                if (char* Pref = SDL_GetPrefPath("OpenDBC", "cache"))
+                {
+                    const std::string CachePath = std::string(Pref) + "studio_vulkan_pipeline_cache.bin";
+                    SDL_free(Pref);
+                    std::size_t Size = 0;
+                    if (void* Data = SDL_GetGPUPipelineCacheData(Gpu_, &Size))
+                    {
+                        constexpr std::size_t KMaxCacheBytes = 64u * 1024u * 1024u;
+                        if (Size > 0 && Size <= KMaxCacheBytes)
+                        {
+                            const std::string TempPath = CachePath + ".tmp";
+                            if (!SDL_SaveFile(TempPath.c_str(), Data, Size) ||
+                                !SDL_RenamePath(TempPath.c_str(), CachePath.c_str()))
+                            {
+                                SDL_RemovePath(TempPath.c_str());
+                            }
+                        }
+                        SDL_free(Data);
+                    }
+                }
+            }
             SDL_DestroyGPUDevice(Gpu_);
             Gpu_ = nullptr;
         }

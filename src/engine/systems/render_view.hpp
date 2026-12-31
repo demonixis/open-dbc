@@ -6,6 +6,7 @@
 #include <cmath>
 #include <glm/glm.hpp>
 #include <limits>
+#include <optional>
 
 namespace dbc
 {
@@ -13,6 +14,22 @@ namespace dbc
     // No camera or window state is read while this view is being rendered.
     struct RenderView
     {
+        static std::array<glm::vec4, 6> BuildNormalizedPlanes(const glm::mat4& Matrix)
+        {
+            const glm::mat4 Rows = glm::transpose(Matrix);
+            std::array<glm::vec4, 6> Planes{
+                Rows[3] + Rows[0], Rows[3] - Rows[0], Rows[3] + Rows[1],
+                Rows[3] - Rows[1], Rows[2],           Rows[3] - Rows[2],
+            };
+            for (glm::vec4& Plane : Planes)
+            {
+                const float Length = glm::length(glm::vec3(Plane));
+                if (Length > 1e-20f)
+                    Plane /= Length;
+            }
+            return Planes;
+        }
+
         const glm::mat4 WorldToView;
         const glm::mat4 Projection;
         const glm::mat4 AdditiveProjection;
@@ -22,6 +39,10 @@ namespace dbc
         const Uint32 PhysicalWidth;
         const Uint32 PhysicalHeight;
         const glm::vec3 CameraPosition = glm::vec3(glm::inverse(WorldToView)[3]);
+        const std::array<glm::vec4, 6> NormalizedPlanes = BuildNormalizedPlanes(Projection);
+        const std::array<glm::vec4, 6> AdditiveNormalizedPlanes = BuildNormalizedPlanes(AdditiveProjection);
+        // Optional world-space left/right eye positions for conservative 2-eye backface culling in stereo multiview.
+        std::optional<std::array<glm::vec3, 2>> StereoEyePositions{};
 
         bool Valid() const
         {
@@ -45,30 +66,16 @@ namespace dbc
 
         glm::vec4 ClipPlane(int Index, bool Additive = false) const
         {
-            const auto Rows = glm::transpose(Additive ? AdditiveProjection : Projection);
-            switch (Index)
-            {
-                case 0:
-                    return Rows[3] + Rows[0];
-                case 1:
-                    return Rows[3] - Rows[0];
-                case 2:
-                    return Rows[3] + Rows[1];
-                case 3:
-                    return Rows[3] - Rows[1];
-                case 4:
-                    return Rows[2];
-                default:
-                    return Rows[3] - Rows[2];
-            }
+            const auto& Planes = Additive ? AdditiveNormalizedPlanes : NormalizedPlanes;
+            return Planes[static_cast<std::size_t>(std::clamp(Index, 0, 5))];
         }
 
         bool ContainsSphere(const glm::vec3& Center, float Radius, bool Additive = false) const
         {
-            for (int Index = 0; Index < 6; ++Index)
+            const auto& Planes = Additive ? AdditiveNormalizedPlanes : NormalizedPlanes;
+            for (const glm::vec4& Plane : Planes)
             {
-                const glm::vec4 Plane = ClipPlane(Index, Additive);
-                if (glm::dot(Plane, glm::vec4(Center, 1.0f)) < -Radius * glm::length(glm::vec3(Plane)))
+                if (Plane.x * Center.x + Plane.y * Center.y + Plane.z * Center.z + Plane.w < -Radius)
                     return false;
             }
             return true;
@@ -121,7 +128,8 @@ namespace dbc
                    LogicalViewport.y == Other.LogicalViewport.y && LogicalViewport.w == Other.LogicalViewport.w &&
                    LogicalViewport.h == Other.LogicalViewport.h && LogicalWidth == Other.LogicalWidth &&
                    LogicalHeight == Other.LogicalHeight && PhysicalWidth == Other.PhysicalWidth &&
-                   PhysicalHeight == Other.PhysicalHeight && CameraPosition == Other.CameraPosition;
+                   PhysicalHeight == Other.PhysicalHeight && CameraPosition == Other.CameraPosition &&
+                   StereoEyePositions == Other.StereoEyePositions;
         }
     };
 

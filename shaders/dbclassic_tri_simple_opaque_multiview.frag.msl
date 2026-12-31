@@ -1,0 +1,218 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct type_TextureStageUniforms
+{
+    int4 stages[8];
+};
+
+struct type_StereoVertexUniforms
+{
+    float4x4 ViewProj[2];
+};
+
+struct type_StereoModelUniforms
+{
+    float4x4 ModelView[2];
+};
+
+struct EyeFragmentUniforms
+{
+    float4 dir_light_direction;
+    float4 dir_light_color;
+    float4 ambient_color;
+    float4 fog_color_dist;
+    float4 flags;
+    int4 light_counts;
+    float4 point_lights[24];
+    float4 spot_lights[18];
+};
+
+struct type_StereoFragmentUniforms
+{
+    EyeFragmentUniforms Eyes[2];
+};
+
+struct type_StereoMaterialUniforms
+{
+    float4 view_to_world[6];
+    float4 material_params;
+    float4 layer_heights;
+    float4 layer_slope;
+};
+
+struct PSMainSimpleOpaque_out
+{
+    float4 out_var_SV_Target0 [[color(0)]];
+};
+
+struct PSMainSimpleOpaque_in
+{
+    float3 in_var_TEXCOORD0 [[user(locn0)]];
+    float3 in_var_TEXCOORD1 [[user(locn1)]];
+    float2 in_var_TEXCOORD2 [[user(locn2)]];
+    float4 in_var_TEXCOORD3 [[user(locn3)]];
+    float4 in_var_TEXCOORD4 [[user(locn4)]];
+    float4 in_var_TEXCOORD5 [[user(locn5)]];
+    float4 in_var_TEXCOORD6 [[user(locn6)]];
+};
+
+fragment PSMainSimpleOpaque_out PSMainSimpleOpaque(PSMainSimpleOpaque_in in [[stage_in]], constant type_StereoFragmentUniforms& StereoFragmentUniforms [[buffer(0)]], texture2d<float> tex0 [[texture(0)]], sampler sampler0 [[sampler(0)]], uint af_view_id [[render_target_array_index]])
+{
+    PSMainSimpleOpaque_out out = {};
+    const uint gl_ViewIndex = af_view_id;
+    float4 _394;
+    do
+    {
+        if (in.in_var_TEXCOORD4.w > 0.5)
+        {
+            float4 _143 = float4(in.in_var_TEXCOORD2.x);
+            _394 = mix(mix(in.in_var_TEXCOORD3, in.in_var_TEXCOORD4, _143), mix(in.in_var_TEXCOORD6, in.in_var_TEXCOORD5, _143), float4(in.in_var_TEXCOORD2.y));
+            break;
+        }
+        float4 _153 = tex0.sample(sampler0, in.in_var_TEXCOORD2);
+        float4 _155 = fast::clamp(_153 * in.in_var_TEXCOORD3, float4(0.0), float4(1.0));
+        float4 _162;
+        if (in.in_var_TEXCOORD4.w < (-0.5))
+        {
+            float4 _161 = _155;
+            _161.w = fast::clamp((-1.0) - in.in_var_TEXCOORD4.w, 0.0, 1.0);
+            _162 = _161;
+        }
+        else
+        {
+            _162 = _155;
+        }
+        float4 _393;
+        do
+        {
+            float _165 = length(in.in_var_TEXCOORD1);
+            if (_165 <= 0.00999999977648258209228515625)
+            {
+                float3 _191;
+                if (StereoFragmentUniforms.Eyes[gl_ViewIndex].flags.y > 0.5)
+                {
+                    float _174 = length(in.in_var_TEXCOORD0);
+                    float _177 = StereoFragmentUniforms.Eyes[gl_ViewIndex].fog_color_dist.w - StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.w;
+                    float _187;
+                    if (abs(_177) > 9.9999999747524270787835121154785e-07)
+                    {
+                        _187 = fast::clamp((_174 - StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.w) / _177, 0.0, 1.0);
+                    }
+                    else
+                    {
+                        _187 = step(StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.w, _174);
+                    }
+                    _191 = mix(_162.xyz, StereoFragmentUniforms.Eyes[gl_ViewIndex].fog_color_dist.xyz, float3(_187));
+                }
+                else
+                {
+                    _191 = _162.xyz;
+                }
+                _393 = float4(powr(precise::max(_191, float3(0.0)), float3(0.4545454680919647216796875)), _162.w);
+                break;
+            }
+            float _199 = fast::clamp(_165, 0.0, 10.0);
+            float3 _201 = in.in_var_TEXCOORD1 / float3(_165);
+            float3 _203 = fast::normalize(-in.in_var_TEXCOORD0);
+            float _206 = precise::max(in.in_var_TEXCOORD5.w, 1.0);
+            float3 _213 = (StereoFragmentUniforms.Eyes[gl_ViewIndex].ambient_color.xyz * StereoFragmentUniforms.Eyes[gl_ViewIndex].ambient_color.w) * powr(precise::max(in.in_var_TEXCOORD4.xyz, float3(0.0)), float3(2.2000000476837158203125));
+            float3 _234;
+            float3 _235;
+            if (StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_color.w > 0.0)
+            {
+                float3 _219 = -StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.xyz;
+                _234 = ((StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_color.xyz * powr(precise::max(dot(_201, fast::normalize(_219 + _203)), 0.0), _206)) * 0.1500000059604644775390625) * _199;
+                _235 = _213 + ((StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_color.xyz * precise::max(dot(_201, _219), 0.0)) * _199);
+            }
+            else
+            {
+                _234 = float3(0.0);
+                _235 = _213;
+            }
+            float3 _238;
+            float3 _241;
+            _238 = _234;
+            _241 = _235;
+            float3 _239;
+            float3 _242;
+            for (int _243 = 0; _243 < StereoFragmentUniforms.Eyes[gl_ViewIndex].light_counts.x; _238 = _239, _241 = _242, _243++)
+            {
+                int _248 = _243 * 2;
+                float3 _255 = StereoFragmentUniforms.Eyes[gl_ViewIndex].point_lights[_248].xyz - in.in_var_TEXCOORD0;
+                float _256 = length(_255);
+                if (_256 < StereoFragmentUniforms.Eyes[gl_ViewIndex].point_lights[_248].w)
+                {
+                    float3 _263 = _255 / float3(precise::max(_256, 9.9999997473787516355514526367188e-05));
+                    float _266 = fast::clamp(1.0 - (_256 / StereoFragmentUniforms.Eyes[gl_ViewIndex].point_lights[_248].w), 0.0, 1.0);
+                    float _267 = _266 * _266;
+                    _239 = _238 + ((((StereoFragmentUniforms.Eyes[gl_ViewIndex].point_lights[_248 + 1].xyz * powr(precise::max(dot(_201, fast::normalize(_263 + _203)), 0.0), _206)) * 0.1500000059604644775390625) * _267) * _199);
+                    _242 = _241 + (((StereoFragmentUniforms.Eyes[gl_ViewIndex].point_lights[_248 + 1].xyz * precise::max(dot(_201, _263), 0.0)) * _267) * _199);
+                }
+                else
+                {
+                    _239 = _238;
+                    _242 = _241;
+                }
+            }
+            float3 _287;
+            float3 _290;
+            _287 = _238;
+            _290 = _241;
+            float3 _288;
+            float3 _291;
+            for (int _292 = 0; _292 < StereoFragmentUniforms.Eyes[gl_ViewIndex].light_counts.y; _287 = _288, _290 = _291, _292++)
+            {
+                int _297 = _292 * 3;
+                int _300 = _297 + 1;
+                int _303 = _297 + 2;
+                float3 _307 = StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_297].xyz - in.in_var_TEXCOORD0;
+                float _308 = length(_307);
+                if (_308 < StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_297].w)
+                {
+                    float3 _315 = _307 / float3(precise::max(_308, 9.9999997473787516355514526367188e-05));
+                    float _325 = fast::clamp((dot(-_315, StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_300].xyz) - StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_303].w) / precise::max(StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_300].w - StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_303].w, 9.9999997473787516355514526367188e-05), 0.0, 1.0);
+                    float _328 = fast::clamp(1.0 - (_308 / StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_297].w), 0.0, 1.0);
+                    float _329 = _328 * _328;
+                    _288 = _287 + (((((StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_303].xyz * powr(precise::max(dot(_201, fast::normalize(_315 + _203)), 0.0), _206)) * 0.1500000059604644775390625) * _329) * _325) * _199);
+                    _291 = _290 + ((((StereoFragmentUniforms.Eyes[gl_ViewIndex].spot_lights[_303].xyz * precise::max(dot(_201, _315), 0.0)) * _329) * _325) * _199);
+                }
+                else
+                {
+                    _288 = _287;
+                    _291 = _290;
+                }
+            }
+            float3 _363 = ((_162.xyz * fast::clamp(_290, float3(0.0), float3(precise::max(2.0, 2.0 * _199)))) + (_287 * powr(precise::max(in.in_var_TEXCOORD5.xyz, float3(0.0)), float3(2.2000000476837158203125)))) + powr(precise::max(in.in_var_TEXCOORD6.xyz, float3(0.0)), float3(2.2000000476837158203125));
+            float3 _385;
+            if (StereoFragmentUniforms.Eyes[gl_ViewIndex].flags.y > 0.5)
+            {
+                float _368 = length(in.in_var_TEXCOORD0);
+                float _371 = StereoFragmentUniforms.Eyes[gl_ViewIndex].fog_color_dist.w - StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.w;
+                float _381;
+                if (abs(_371) > 9.9999999747524270787835121154785e-07)
+                {
+                    _381 = fast::clamp((_368 - StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.w) / _371, 0.0, 1.0);
+                }
+                else
+                {
+                    _381 = step(StereoFragmentUniforms.Eyes[gl_ViewIndex].dir_light_direction.w, _368);
+                }
+                _385 = mix(_363, StereoFragmentUniforms.Eyes[gl_ViewIndex].fog_color_dist.xyz, float3(_381));
+            }
+            else
+            {
+                _385 = _363;
+            }
+            _393 = float4(powr(precise::max(_385, float3(0.0)), float3(0.4545454680919647216796875)), _162.w);
+            break;
+        } while(false);
+        _394 = _393;
+        break;
+    } while(false);
+    out.out_var_SV_Target0 = _394;
+    return out;
+}
+

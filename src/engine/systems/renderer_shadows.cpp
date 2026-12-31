@@ -118,7 +118,14 @@ namespace dbc
         }
     }
 
-    bool RendererSystem::UploadShadowVolumes(SDL_GPUCommandBuffer* Cmd)
+    std::size_t RendererSystem::PendingShadowVolumeBytes() const
+    {
+        if (!ShadowVolumesStale_ || ShadowVolumeIndexCount_ == 0)
+            return 0;
+        return ShadowVolumeVertexCount_ * sizeof(Vec3) + ShadowVolumeIndexCount_ * sizeof(uint32_t);
+    }
+
+    bool RendererSystem::PrepareShadowVolumeBuffers()
     {
         if (!ShadowVolumesStale_)
             return true;
@@ -128,7 +135,7 @@ namespace dbc
             return true;
         }
         SDL_GPUDevice* Device = Kernel_.Gpu().GpuDevice();
-        if (!Device || !Cmd)
+        if (!Device)
             return false;
         const std::size_t VertexBytes = ShadowVolumeVertexCount_ * sizeof(Vec3);
         const std::size_t IndexBytes = ShadowVolumeIndexCount_ * sizeof(uint32_t);
@@ -154,18 +161,18 @@ namespace dbc
                 ReportRenderError(std::string("shadow volume buffer creation failed: ") + SDL_GetError());
             return Buffer != nullptr;
         };
-        if (!EnsureBuffer(ShadowVertexBuffer_, ShadowVertexCapacity_, SDL_GPU_BUFFERUSAGE_VERTEX, VertexBytes) ||
-            !EnsureBuffer(ShadowIndexBuffer_, ShadowIndexCapacity_, SDL_GPU_BUFFERUSAGE_INDEX, IndexBytes))
-            return false;
-        SDL_GPUTransferBuffer* Transfer = MeshTransferBuffer(VertexBytes + IndexBytes);
-        if (!Transfer)
-            return false;
+        return EnsureBuffer(ShadowVertexBuffer_, ShadowVertexCapacity_, SDL_GPU_BUFFERUSAGE_VERTEX, VertexBytes) &&
+               EnsureBuffer(ShadowIndexBuffer_, ShadowIndexCapacity_, SDL_GPU_BUFFERUSAGE_INDEX, IndexBytes);
+    }
 
-        auto* Mapped = static_cast<std::byte*>(SDL_MapGPUTransferBuffer(Device, Transfer, true));
-        if (!Mapped)
-            return false;
-        std::byte* VertexOutput = Mapped;
-        auto* NearCapOutput = reinterpret_cast<uint32_t*>(Mapped + VertexBytes);
+    void RendererSystem::StagePendingShadowVolumes(std::byte* Mapped, std::size_t& Offset) const
+    {
+        if (!ShadowVolumesStale_ || ShadowVolumeIndexCount_ == 0)
+            return;
+        const std::size_t VertexBytes = ShadowVolumeVertexCount_ * sizeof(Vec3);
+        const std::size_t IndexBytes = ShadowVolumeIndexCount_ * sizeof(uint32_t);
+        std::byte* VertexOutput = Mapped + Offset;
+        auto* NearCapOutput = reinterpret_cast<uint32_t*>(Mapped + Offset + VertexBytes);
         uint32_t* IndexOutput = NearCapOutput + ShadowNearCapIndexCount_;
         uint32_t BaseVertex = 0;
         for (const auto& [Id, Caster] : ShadowCasters_)
@@ -181,20 +188,24 @@ namespace dbc
                 *IndexOutput++ = BaseVertex + Index;
             BaseVertex += static_cast<uint32_t>(Caster.Vertices.size());
         }
-        SDL_UnmapGPUTransferBuffer(Device, Transfer);
+        Offset += VertexBytes + IndexBytes;
+    }
 
-        SDL_GPUCopyPass* Copy = SDL_BeginGPUCopyPass(Cmd);
-        if (!Copy)
-            return false;
-        const SDL_GPUTransferBufferLocation VertexSource{Transfer, 0};
-        const SDL_GPUBufferRegion VertexDestination{ShadowVertexBuffer_, 0, static_cast<Uint32>(VertexBytes)};
+    void RendererSystem::EncodePendingShadowVolumes(SDL_GPUCopyPass* Copy, SDL_GPUTransferBuffer* Transfer,
+                                                    std::size_t& Offset)
+    {
+        if (!ShadowVolumesStale_ || ShadowVolumeIndexCount_ == 0)
+            return;
+        const auto VertexBytes = static_cast<Uint32>(ShadowVolumeVertexCount_ * sizeof(Vec3));
+        const auto IndexBytes = static_cast<Uint32>(ShadowVolumeIndexCount_ * sizeof(uint32_t));
+        const SDL_GPUTransferBufferLocation VertexSource{Transfer, static_cast<Uint32>(Offset)};
+        const SDL_GPUBufferRegion VertexDestination{ShadowVertexBuffer_, 0, VertexBytes};
         SDL_UploadToGPUBuffer(Copy, &VertexSource, &VertexDestination, true);
-        const SDL_GPUTransferBufferLocation IndexSource{Transfer, static_cast<Uint32>(VertexBytes)};
-        const SDL_GPUBufferRegion IndexDestination{ShadowIndexBuffer_, 0, static_cast<Uint32>(IndexBytes)};
+        const SDL_GPUTransferBufferLocation IndexSource{Transfer, static_cast<Uint32>(Offset + VertexBytes)};
+        const SDL_GPUBufferRegion IndexDestination{ShadowIndexBuffer_, 0, IndexBytes};
         SDL_UploadToGPUBuffer(Copy, &IndexSource, &IndexDestination, true);
-        SDL_EndGPUCopyPass(Copy);
+        Offset += VertexBytes + IndexBytes;
         ShadowVolumesStale_ = false;
-        return true;
     }
 
     void RendererSystem::ReleaseShadowVolumes()

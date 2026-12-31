@@ -6,7 +6,7 @@ file(GLOB_RECURSE OPENDBC_RUNTIME_FINGERPRINT_INPUTS CONFIGURE_DEPENDS
     "tools/studio/src/*.cpp" "tools/studio/src/*.hpp" "tools/studio/src/*.mm"
     "tools/runner/*.cpp" "tools/runner/*.hpp" "tools/runner/*.mm" "tools/runner/*.in"
     "sdk/*.h"
-    "shaders/*.hlsl" "shaders/*.spv" "shaders/*.msl"
+    "shaders/*.hlsl" "shaders/*.hlsli" "shaders/*.spv" "shaders/*.msl"
     "cmake/*.cmake" "cmake/*.patch")
 list(APPEND OPENDBC_RUNTIME_FINGERPRINT_INPUTS
     "CMakeLists.txt"

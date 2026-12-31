@@ -1,0 +1,33 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct type_StereoVertexUniforms
+{
+    float4x4 ViewProj[2];
+};
+
+struct type_StereoModelUniforms
+{
+    float4x4 ModelView[2];
+};
+
+struct VSMain_out
+{
+    float4 gl_Position [[position]];
+};
+
+struct VSMain_in
+{
+    float3 in_var_POSITION [[attribute(0)]];
+};
+
+vertex VSMain_out VSMain(VSMain_in in [[stage_in]], constant type_StereoVertexUniforms& StereoVertexUniforms [[buffer(0)]], constant type_StereoModelUniforms& StereoModelUniforms [[buffer(1)]], uint af_view_id [[amplification_id]])
+{
+    VSMain_out out = {};
+    const uint gl_ViewIndex = af_view_id;
+    out.gl_Position = StereoVertexUniforms.ViewProj[gl_ViewIndex] * (StereoModelUniforms.ModelView[gl_ViewIndex] * float4(in.in_var_POSITION, 1.0));
+    return out;
+}
+

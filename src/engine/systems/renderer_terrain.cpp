@@ -45,7 +45,7 @@ namespace dbc
         if (!Device)
             return;
         const glm::vec3 Camera = View.CameraPosition;
-        std::vector<int> Steps;
+        auto& Steps = TerrainSteps_;
         K.Matrices().ForEachTerrain(
             [&](int TerrainId, const Matrix& Terrain)
             {
@@ -121,6 +121,7 @@ namespace dbc
                 Batch.Texture = Img ? dbc::ImageGpuTexture(K, *Img, false) : nullptr;
                 if (!Batch.Texture)
                     Batch.Texture = WhiteGpuTexture(K);
+                Batch.OpaqueAlpha = !Img || !Img->HasAlpha;
                 Batch.Style.Wireframe = Terrain.Wireframe;
                 Batch.Style.Fog = Terrain.Fog;
                 Batch.Style.Ambient = Terrain.Ambient;
@@ -129,16 +130,20 @@ namespace dbc
                 Batch.Style.TextureMipModes[0] = Terrain.MipMode;
                 if (Terrain.LayerImages != std::array<int, 4>{})
                 {
+                    bool LayersOpaque = true;
                     // Stages 0 to 3 repeat the four layers; a deleted image leaves its layer white.
                     const auto Layer = [&](std::size_t Index) -> SDL_GPUTexture*
                     {
                         Image* LayerImage = K.ImageStoreRef().GetImage(Terrain.LayerImages[Index]);
+                        if (LayerImage && LayerImage->HasAlpha)
+                            LayersOpaque = false;
                         SDL_GPUTexture* Texture = LayerImage ? dbc::ImageGpuTexture(K, *LayerImage, false) : nullptr;
                         return Texture ? Texture : WhiteGpuTexture(K);
                     };
                     Batch.Texture = Layer(0);
                     for (std::size_t Index = 1; Index < 4; ++Index)
                         Batch.AuxiliaryTextures[Index - 1] = Layer(Index);
+                    Batch.OpaqueAlpha = LayersOpaque;
                     Batch.Style.TextureAddressModes[0] = 0;
                     Batch.Style.BuiltInEffect = 5;
                     // Each blend spreads over 5 units of height, or 8 degrees of slope, on either side.
@@ -151,6 +156,7 @@ namespace dbc
                     Batch.Style.LayerSlope = {Steepness(Terrain.LayerSlope - KSlopeBlend),
                                               Steepness(Terrain.LayerSlope + KSlopeBlend), Terrain.LayerTiles, 0.0f};
                 }
+                Batch.StyleHash = SurfaceStyleHash(Batch.Style);
                 Batch.StaticVertices = Entry.Vertices;
                 Batch.FirstIndex = FirstIndex;
                 Batch.IndexCount = IndexCount;
@@ -159,15 +165,8 @@ namespace dbc
             });
     }
 
-    bool RendererSystem::UploadStaticTerrains(std::span<PreparedViewGeometry> Geometry, SDL_GPUCommandBuffer* Cmd)
+    std::size_t RendererSystem::PendingStaticTerrainBytes() const
     {
-        SDL_GPUDevice* Device = Kernel_.Gpu().GpuDevice();
-        std::size_t IndexCount = 0;
-        for (PreparedViewGeometry& View : Geometry)
-        {
-            View.TerrainIndexOffset = static_cast<Uint32>(IndexCount);
-            IndexCount += View.TerrainIndices.size();
-        }
         std::size_t VertexBytes = 0;
         for (const auto& [TerrainId, Entry] : StaticTerrains_)
         {
@@ -175,31 +174,17 @@ namespace dbc
             if (Entry.PendingUpload)
                 VertexBytes += Entry.Mesh.Vertices.size() * sizeof(TerrainVertex);
         }
-        const std::size_t InstanceBytes = TerrainInstanceUploaded_ ? 0 : sizeof(GpuVertex);
-        const std::size_t IndexBytes = IndexCount * sizeof(uint32_t);
-        const std::size_t TotalBytes = VertexBytes + InstanceBytes + IndexBytes;
-        if (IndexCount == 0 && VertexBytes == 0)
-            return true;
-        if (!Device || !Cmd)
-            return false;
-        if (TotalBytes > std::numeric_limits<Uint32>::max())
-        {
-            ReportRenderError("terrain geometry exceeds the GPU buffer limit");
-            return false;
-        }
+        const bool NeedsInstance = !StaticTerrains_.empty() && !TerrainInstanceUploaded_;
+        return VertexBytes + (NeedsInstance ? sizeof(GpuVertex) : 0u);
+    }
 
-        const auto Recreate = [&](auto*& Resource, Uint32& Capacity, Uint32 Needed, auto&& Create, auto&& Release)
-        {
-            if (Resource && Capacity >= Needed)
-                return true;
-            if (Resource)
-                Release(Resource);
-            Capacity = std::max<Uint32>(Needed, Capacity * 2);
-            Resource = Create(Capacity);
-            if (!Resource)
-                Capacity = 0;
-            return Resource != nullptr;
-        };
+    bool RendererSystem::PrepareStaticTerrainBuffers()
+    {
+        if (StaticTerrains_.empty())
+            return true;
+        SDL_GPUDevice* Device = Kernel_.Gpu().GpuDevice();
+        if (!Device)
+            return false;
         if (!TerrainInstanceBuffer_)
         {
             SDL_GPUBufferCreateInfo Info{};
@@ -207,39 +192,17 @@ namespace dbc
             Info.size = sizeof(GpuVertex);
             TerrainInstanceBuffer_ = SDL_CreateGPUBuffer(Device, &Info);
             TerrainInstanceUploaded_ = false;
+            if (!TerrainInstanceBuffer_)
+            {
+                ReportRenderError(std::string("terrain instance buffer creation failed: ") + SDL_GetError());
+                return false;
+            }
         }
-        const bool Ready =
-            TerrainInstanceBuffer_ &&
-            (IndexBytes == 0 || Recreate(
-                                    TerrainIndexBuffer_, TerrainIndexCapacity_, static_cast<Uint32>(IndexBytes),
-                                    [&](Uint32 Size)
-                                    {
-                                        SDL_GPUBufferCreateInfo Info{};
-                                        Info.usage = SDL_GPU_BUFFERUSAGE_INDEX;
-                                        Info.size = Size;
-                                        return SDL_CreateGPUBuffer(Device, &Info);
-                                    },
-                                    [&](SDL_GPUBuffer* Buffer) { SDL_ReleaseGPUBuffer(Device, Buffer); })) &&
-            Recreate(
-                TerrainTransfer_, TerrainTransferCapacity_, static_cast<Uint32>(TotalBytes),
-                [&](Uint32 Size)
-                {
-                    SDL_GPUTransferBufferCreateInfo Info{};
-                    Info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-                    Info.size = Size;
-                    return SDL_CreateGPUTransferBuffer(Device, &Info);
-                },
-                [&](SDL_GPUTransferBuffer* Buffer) { SDL_ReleaseGPUTransferBuffer(Device, Buffer); });
-        if (!Ready)
-        {
-            ReportRenderError(std::string("terrain buffer creation failed: ") + SDL_GetError());
-            return false;
-        }
+        return true;
+    }
 
-        auto* Mapped = static_cast<std::byte*>(SDL_MapGPUTransferBuffer(Device, TerrainTransfer_, true));
-        if (!Mapped)
-            return false;
-        std::size_t Offset = 0;
+    void RendererSystem::StagePendingStaticTerrains(std::byte* Mapped, std::size_t& Offset) const
+    {
         for (const auto& [TerrainId, Entry] : StaticTerrains_)
         {
             (void)TerrainId;
@@ -249,33 +212,25 @@ namespace dbc
             SDL_memcpy(Mapped + Offset, Entry.Mesh.Vertices.data(), Bytes);
             Offset += Bytes;
         }
-        if (InstanceBytes != 0)
+        if (!StaticTerrains_.empty() && !TerrainInstanceUploaded_)
         {
-            // What every CPU terrain vertex carries besides position, normal and UV: white colour and the
-            // default material (terrains have no material commands).
             GpuVertex Constant{};
             FillSurfaceMaterial(Constant, SurfaceStyle{});
             SDL_memcpy(Mapped + Offset, &Constant, sizeof(Constant));
             Offset += sizeof(Constant);
         }
-        for (const PreparedViewGeometry& View : Geometry)
-        {
-            SDL_memcpy(Mapped + Offset, View.TerrainIndices.data(), View.TerrainIndices.size() * sizeof(uint32_t));
-            Offset += View.TerrainIndices.size() * sizeof(uint32_t);
-        }
-        SDL_UnmapGPUTransferBuffer(Device, TerrainTransfer_);
+    }
 
-        SDL_GPUCopyPass* Copy = SDL_BeginGPUCopyPass(Cmd);
-        if (!Copy)
-            return false;
-        Offset = 0;
+    void RendererSystem::EncodePendingStaticTerrains(SDL_GPUCopyPass* Copy, SDL_GPUTransferBuffer* Transfer,
+                                                     std::size_t& Offset)
+    {
         for (auto& [TerrainId, Entry] : StaticTerrains_)
         {
             (void)TerrainId;
             if (!Entry.PendingUpload)
                 continue;
             const auto Bytes = static_cast<Uint32>(Entry.Mesh.Vertices.size() * sizeof(TerrainVertex));
-            const SDL_GPUTransferBufferLocation Source{TerrainTransfer_, static_cast<Uint32>(Offset)};
+            const SDL_GPUTransferBufferLocation Source{Transfer, static_cast<Uint32>(Offset)};
             const SDL_GPUBufferRegion Destination{Entry.Vertices, 0, Bytes};
             SDL_UploadToGPUBuffer(Copy, &Source, &Destination, false);
             Offset += Bytes;
@@ -284,22 +239,14 @@ namespace dbc
             Entry.Mesh.Vertices.clear();
             Entry.Mesh.Vertices.shrink_to_fit();
         }
-        if (InstanceBytes != 0)
+        if (!StaticTerrains_.empty() && !TerrainInstanceUploaded_)
         {
-            const SDL_GPUTransferBufferLocation Source{TerrainTransfer_, static_cast<Uint32>(Offset)};
+            const SDL_GPUTransferBufferLocation Source{Transfer, static_cast<Uint32>(Offset)};
             const SDL_GPUBufferRegion Destination{TerrainInstanceBuffer_, 0, sizeof(GpuVertex)};
             SDL_UploadToGPUBuffer(Copy, &Source, &Destination, false);
             Offset += sizeof(GpuVertex);
             TerrainInstanceUploaded_ = true;
         }
-        if (IndexBytes != 0)
-        {
-            const SDL_GPUTransferBufferLocation Source{TerrainTransfer_, static_cast<Uint32>(Offset)};
-            const SDL_GPUBufferRegion Destination{TerrainIndexBuffer_, 0, static_cast<Uint32>(IndexBytes)};
-            SDL_UploadToGPUBuffer(Copy, &Source, &Destination, true);
-        }
-        SDL_EndGPUCopyPass(Copy);
-        return true;
     }
 
     void RendererSystem::ReleaseStaticTerrains()
@@ -313,19 +260,11 @@ namespace dbc
                 if (Entry.Vertices)
                     SDL_ReleaseGPUBuffer(Device, Entry.Vertices);
             }
-            if (TerrainIndexBuffer_)
-                SDL_ReleaseGPUBuffer(Device, TerrainIndexBuffer_);
             if (TerrainInstanceBuffer_)
                 SDL_ReleaseGPUBuffer(Device, TerrainInstanceBuffer_);
-            if (TerrainTransfer_)
-                SDL_ReleaseGPUTransferBuffer(Device, TerrainTransfer_);
         }
         StaticTerrains_.clear();
-        TerrainIndexBuffer_ = nullptr;
         TerrainInstanceBuffer_ = nullptr;
-        TerrainTransfer_ = nullptr;
-        TerrainIndexCapacity_ = 0;
-        TerrainTransferCapacity_ = 0;
         TerrainInstanceUploaded_ = false;
     }
 } // namespace dbc

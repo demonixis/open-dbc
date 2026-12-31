@@ -138,6 +138,7 @@ namespace dbc
         TextAtlas_->NextY = 1;
         TextAtlas_->RowH = 0;
         TextAtlas_->Dirty = false;
+        TextAtlas_->DirtyRect = SDL_Rect{0, 0, 0, 0};
 
         if (TtfInitialized_)
         {
@@ -309,6 +310,7 @@ namespace dbc
         TextAtlas_->RowH = 0;
         TextAtlas_->Glyphs.clear();
         TextAtlas_->Dirty = true;
+        TextAtlas_->DirtyRect = SDL_Rect{0, 0, TextAtlas_->Width, TextAtlas_->Height};
         return true;
     }
 
@@ -523,6 +525,14 @@ namespace dbc
 
         TextAtlas_->NextX += GlyphW + 1;
         TextAtlas_->RowH = std::max(TextAtlas_->RowH, GlyphH);
+        if (!TextAtlas_->Dirty || TextAtlas_->DirtyRect.w <= 0 || TextAtlas_->DirtyRect.h <= 0)
+        {
+            TextAtlas_->DirtyRect = Dst;
+        }
+        else
+        {
+            SDL_GetRectUnion(&TextAtlas_->DirtyRect, &Dst, &TextAtlas_->DirtyRect);
+        }
         TextAtlas_->Dirty = true;
 
         SDL_DestroySurface(GlyphSurface);
@@ -557,13 +567,23 @@ namespace dbc
         {
             return;
         }
-        if (TextAtlas_->GpuTexture && Kernel_.Gpu().GpuDevice())
+        if (!TextAtlas_->GpuTexture)
         {
-            SDL_ReleaseGPUTexture(Kernel_.Gpu().GpuDevice(), TextAtlas_->GpuTexture);
-            TextAtlas_->GpuTexture = nullptr;
+            // Glyph atlases are 2D screen overlays and never need mipmaps.
+            TextAtlas_->GpuTexture = Kernel_.Gpu().CreateGpuTextureFromSurface(TextAtlas_->Surface, false);
         }
-        TextAtlas_->GpuTexture = Kernel_.Gpu().CreateGpuTextureFromSurface(TextAtlas_->Surface);
+        else if (TextAtlas_->DirtyRect.w > 0 && TextAtlas_->DirtyRect.h > 0)
+        {
+            const SDL_Rect Area = TextAtlas_->DirtyRect;
+            if (!Kernel_.Gpu().UpdateGpuTextureFromSurface(TextAtlas_->GpuTexture, TextAtlas_->Surface,
+                                                           std::span<const SDL_Rect>(&Area, 1), false))
+            {
+                SDL_ReleaseGPUTexture(Kernel_.Gpu().GpuDevice(), TextAtlas_->GpuTexture);
+                TextAtlas_->GpuTexture = Kernel_.Gpu().CreateGpuTextureFromSurface(TextAtlas_->Surface, false);
+            }
+        }
         TextAtlas_->Dirty = false;
+        TextAtlas_->DirtyRect = SDL_Rect{0, 0, 0, 0};
     }
 
     // -----------------------------------------------------------------------

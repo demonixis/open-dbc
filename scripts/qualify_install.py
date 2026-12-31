@@ -21,12 +21,30 @@ REFERENCE_SOURCES = tuple(
     for Name in ("darkbasic_reference.md", "dbpro_reference.md", "open-dbc_reference.md")
 )
 OPENXR_LOADER_PREFIXES = ("libopenxr_loader", "openxr_loader")
-SHADER_NAMES = tuple(
-    f"{shader}.{stage}.{format}"
-    for shader in ("dbclassic_tri", "shadow_volume", "vr_transfer")
-    for format in ("spv", "msl")
-    for stage in ("vert", "frag")
-) + ("dbclassic_mesh.vert.spv", "dbclassic_mesh.vert.msl")
+SHADER_NAMES = (
+    "dbclassic_tri.vert.spv", "dbclassic_tri.frag.spv", "dbclassic_tri.vert.msl", "dbclassic_tri.frag.msl",
+    "dbclassic_tri_opaque.frag.spv", "dbclassic_tri_opaque.frag.msl",
+    "dbclassic_tri_simple.frag.spv", "dbclassic_tri_simple.frag.msl",
+    "dbclassic_tri_simple_opaque.frag.spv", "dbclassic_tri_simple_opaque.frag.msl",
+    "dbclassic_mesh.vert.spv", "dbclassic_mesh.vert.msl",
+    "dbclassic_mesh_simple.vert.spv", "dbclassic_mesh_simple.vert.msl",
+    "dbclassic_tri_multiview.vert.spv", "dbclassic_tri_multiview.frag.spv",
+    "dbclassic_tri_multiview.vert.msl", "dbclassic_tri_multiview.frag.msl",
+    "dbclassic_tri_opaque_multiview.frag.spv", "dbclassic_tri_opaque_multiview.frag.msl",
+    "dbclassic_tri_simple_multiview.frag.spv", "dbclassic_tri_simple_multiview.frag.msl",
+    "dbclassic_tri_simple_opaque_multiview.frag.spv", "dbclassic_tri_simple_opaque_multiview.frag.msl",
+    "dbclassic_mesh_multiview.vert.spv", "dbclassic_mesh_multiview.vert.msl",
+    "dbclassic_mesh_simple_multiview.vert.spv", "dbclassic_mesh_simple_multiview.vert.msl",
+    "shadow_volume.vert.spv", "shadow_volume.frag.spv", "shadow_volume.vert.msl", "shadow_volume.frag.msl",
+    "shadow_volume_multiview.vert.spv", "shadow_volume_multiview.frag.spv",
+    "shadow_volume_multiview.vert.msl", "shadow_volume_multiview.frag.msl",
+    "vr_transfer.vert.spv", "vr_transfer.frag.spv", "vr_transfer.vert.msl", "vr_transfer.frag.msl",
+    "vr_transfer_array.vert.spv", "vr_transfer_array.frag.spv",
+    "vr_transfer_array.vert.msl", "vr_transfer_array.frag.msl",
+    "vr_spacewarp.vert.spv", "vr_spacewarp.frag.spv", "vr_spacewarp.vert.msl", "vr_spacewarp.frag.msl",
+    "vr_spacewarp_mesh.vert.spv", "vr_spacewarp_mesh.vert.msl",
+    "vr_spacewarp_sky.vert.spv", "vr_spacewarp_sky.vert.msl",
+)
 REQUIRED_LICENSES = (
     "LICENSE",
     "Dark-Basic-Pro-LICENSE.md",

@@ -136,6 +136,8 @@ namespace
                                              SDL_GPUTextureFormat Format, XrSwapchain* Chain,
                                              SDL_GPUTexture*** Textures)
             {
+                if (Info->arraySize > 1)
+                    return XR_ERROR_FEATURE_UNSUPPORTED;
                 if (Active->RefuseCopy && (Info->usageFlags & XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT))
                     return XR_ERROR_FEATURE_UNSUPPORTED;
                 const int Eye = Active->SwapchainCalls++ % 2;

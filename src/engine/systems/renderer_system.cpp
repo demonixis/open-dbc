@@ -190,6 +190,56 @@ namespace dbc
         return Mean;
     }
 
+    void RendererSystem::RecordGpuTiming(double GpuMs, std::span<const GpuPassTiming> Passes)
+    {
+        if (!(GpuMs > 0.0) || !std::isfinite(GpuMs))
+            return;
+        GpuMillisecondsTotal_ += GpuMs;
+        ++GpuTimingSamples_;
+        for (const GpuPassTiming& Pass : Passes)
+        {
+            const std::string_view Name(Pass.Name.data());
+            if (Name.empty())
+                continue;
+            bool Found = false;
+            for (PassTimingAccumulator& Entry : PassTimingTotals_)
+            {
+                if (Entry.Name == Name)
+                {
+                    Entry.TotalMs += Pass.DurationMs;
+                    ++Entry.Samples;
+                    Found = true;
+                    break;
+                }
+            }
+            if (!Found)
+                PassTimingTotals_.push_back({std::string(Name), Pass.DurationMs, 1});
+        }
+    }
+
+    double RendererSystem::MeanGpuMilliseconds() const
+    {
+        return GpuTimingSamples_ > 0 ? GpuMillisecondsTotal_ / static_cast<double>(GpuTimingSamples_) : 0.0;
+    }
+
+    std::vector<GpuPassTiming> RendererSystem::MeanPassTimings() const
+    {
+        std::vector<GpuPassTiming> Result;
+        Result.reserve(PassTimingTotals_.size());
+        for (const PassTimingAccumulator& Entry : PassTimingTotals_)
+        {
+            if (Entry.Samples <= 0)
+                continue;
+            GpuPassTiming Timing{};
+            const std::size_t Length = std::min(Entry.Name.size(), Timing.Name.size() - 1);
+            std::memcpy(Timing.Name.data(), Entry.Name.data(), Length);
+            Timing.Name[Length] = '\0';
+            Timing.DurationMs = Entry.TotalMs / static_cast<double>(Entry.Samples);
+            Result.push_back(Timing);
+        }
+        return Result;
+    }
+
     RenderFrameState RendererSystem::PrepareFrame(double DeltaSeconds, bool Retain2d, bool HudLast)
     {
         EngineKernel& K = Kernel_;
@@ -249,8 +299,8 @@ namespace dbc
         dbc::RenderObjects(K, Tris, OverlayTris, Scene.get(), GpuMeshes);
         dbc::RenderParticles(K, Tris);
         Uint64 OrderStart = SDL_GetPerformanceCounter();
-        OrderWorldTriangles(Scene->World);
-        dbc::GroupGpuMeshDraws(Scene->MeshDraws);
+        OrderWorldTriangles(Scene->World, OrderScratch_);
+        dbc::GroupGpuMeshDraws(Scene->MeshDraws, Scene->MeshInstances);
         OrderTicks += SDL_GetPerformanceCounter() - OrderStart;
         if (HasReflection)
         {
@@ -271,12 +321,12 @@ namespace dbc
             for (Triangle& TriangleValue : ReflectedTris)
                 TriangleValue.Style.ReflectionPass = true;
             OrderStart = SDL_GetPerformanceCounter();
-            OrderWorldTriangles(Scene->Reflected);
+            OrderWorldTriangles(Scene->Reflected, OrderScratch_);
             OrderTicks += SDL_GetPerformanceCounter() - OrderStart;
         }
         // Overlays: always back-to-front (2D compositing order).
         OrderStart = SDL_GetPerformanceCounter();
-        OrderOverlayTriangles(Scene->Overlay);
+        OrderOverlayTriangles(Scene->Overlay, OrderScratch_);
         OrderTicks += SDL_GetPerformanceCounter() - OrderStart;
         CacheScene(Scene);
         return Scene;
@@ -373,8 +423,12 @@ namespace dbc
         auto& Batches = Geometry.Batches;
         Vertices.clear();
         Batches.clear();
+        Geometry.DynamicBuffer = nullptr;
         Geometry.MeshInstances = 0;
         Geometry.MeshIndices = 0;
+        Geometry.TerrainIndexOffset = 0;
+        Geometry.TerrainIndexByteOffset = 0;
+        Geometry.HasCustomEffects = false;
         {
             const std::size_t TriangleCount =
                 Tris.size() + Scene.Reflected.Triangles.size() + Scene.Overlay.Triangles.size();
@@ -387,7 +441,7 @@ namespace dbc
                                        Tri.Uv, Tri.Transparent, Tri.Is2d, Tri.Additive, Tri.Style, nullptr, false,
                                        Tri.AlphaDepthWrite, Tri.MatrixGhostMode, Tri.DepthWrite, Tri.DepthTest,
                                        Tri.AuxiliaryGpuTextures, Tri.CubeGpuTexture, &Tri.AuxiliaryUvs,
-                                       Tri.CubeDirection);
+                                       Tri.CubeDirection, Tri.OpaqueAlpha);
             };
             const auto AppendOrdered = [&](const OrderedTriangles& List, std::vector<GpuVertex>& ListVertices,
                                            std::vector<GpuBatch>& ListBatches)
@@ -553,57 +607,135 @@ namespace dbc
         Geometry.ClearColor = ClearColor;
         Geometry.HasReflection = HasReflection && !Geometry.SceneHidden;
         Geometry.HasShadow = HasShadow && !Geometry.SceneHidden;
+        Geometry.HasCustomEffects = std::any_of(Batches.begin(), Batches.end(),
+                                                [](const GpuBatch& Batch) { return Batch.Style.EffectId != 0; });
         Current_.ConvertMilliseconds += TicksToMilliseconds(SDL_GetPerformanceCounter() - ConvertStart);
         return true;
     }
 
-    bool RendererSystem::UploadPreparedViews(std::span<PreparedViewGeometry> Geometry, SDL_GPUCommandBuffer* Cmd)
+    bool RendererSystem::UploadPreparedViews(std::span<PreparedViewGeometry> Geometry, SDL_GPUCommandBuffer* Cmd,
+                                             bool ManagedFrame)
     {
         const StepTimer Timer{Current_.UploadMilliseconds};
-        if (!UploadStaticTerrains(Geometry, Cmd) || !UploadGpuMeshes(Cmd) || !UploadShadowVolumes(Cmd))
+        if (!Cmd)
             return false;
-        auto& Gpu = Kernel_.Gpu();
-        // Each view's vertices, then its GPU mesh instance records, in the one frame vertex buffer.
-        std::size_t Bytes = 0;
+        if (!PrepareStaticTerrainBuffers() || !PrepareShadowVolumeBuffers())
+            return false;
+
+        const std::size_t StaticBytes =
+            PendingStaticTerrainBytes() + PendingGpuMeshBytes() + PendingShadowVolumeBytes();
+        if (StaticBytes > std::numeric_limits<Uint32>::max())
+        {
+            ReportRenderError("static upload exceeds the GPU transfer limit");
+            return false;
+        }
+
+        std::size_t DynamicBytes = 0;
         for (auto& View : Geometry)
         {
-            const std::size_t ViewBytes =
-                View.Vertices.size() * sizeof(GpuVertex) + std::size_t{View.MeshInstances} * sizeof(GpuMeshInstance);
-            if (ViewBytes > std::numeric_limits<Uint32>::max() - Bytes)
+            View.DynamicBuffer = nullptr;
+            View.TerrainIndexOffset = 0;
+
+            const std::size_t VertexBytes = View.Vertices.size() * sizeof(GpuVertex);
+            const std::size_t InstanceBytes = std::size_t{View.MeshInstances} * sizeof(GpuMeshInstance);
+            const std::size_t TerrainIndexBytes = View.TerrainIndices.size() * sizeof(uint32_t);
+            const std::size_t ViewBytes = VertexBytes + InstanceBytes + TerrainIndexBytes;
+            if (ViewBytes > std::numeric_limits<Uint32>::max() - DynamicBytes)
             {
                 ReportRenderError("combined view geometry exceeds the GPU buffer limit");
                 return false;
             }
-            View.VertexOffset = static_cast<Uint32>(Bytes);
-            View.MeshInstanceOffset = static_cast<Uint32>(Bytes + View.Vertices.size() * sizeof(GpuVertex));
-            Bytes += ViewBytes;
+            // All three record types are exact multiples of 4 bytes, matching vertex/index buffer alignment.
+            View.VertexOffset = static_cast<Uint32>(DynamicBytes);
+            View.MeshInstanceOffset = static_cast<Uint32>(DynamicBytes + VertexBytes);
+            View.TerrainIndexByteOffset = static_cast<Uint32>(DynamicBytes + VertexBytes + InstanceBytes);
+            DynamicBytes += ViewBytes;
         }
-        if (!Bytes)
-            return true;
-        const auto Count = static_cast<Uint32>((Bytes + sizeof(GpuVertex) - 1) / sizeof(GpuVertex));
-        if (!Cmd || !Gpu.EnsureGpuVertexCapacity(Count))
-            return false;
-        auto* Mapped =
-            static_cast<std::byte*>(SDL_MapGPUTransferBuffer(Gpu.GpuDevice(), Gpu.GpuTransferBuffer(), true));
-        if (!Mapped)
-            return false;
-        for (const auto& View : Geometry)
+
+        auto& Gpu = Kernel_.Gpu();
+        DynamicBufferSlice DynamicSlice{};
+        if (DynamicBytes > 0)
         {
-            if (!View.Vertices.empty())
-                SDL_memcpy(Mapped + View.VertexOffset, View.Vertices.data(), View.Vertices.size() * sizeof(GpuVertex));
-            for (Uint32 Index = 0; Index < View.MeshInstances; ++Index)
-                SDL_memcpy(Mapped + View.MeshInstanceOffset + Index * sizeof(GpuMeshInstance),
-                           &View.Scene->MeshDraws[Index].Instance, sizeof(GpuMeshInstance));
+            if (!Gpu.BeginDynamicUpload(static_cast<Uint32>(DynamicBytes), ManagedFrame, DynamicSlice))
+                return false;
+            for (auto& View : Geometry)
+            {
+                View.DynamicBuffer = DynamicSlice.Buffer;
+                if (!View.Vertices.empty())
+                    SDL_memcpy(DynamicSlice.Mapped + View.VertexOffset, View.Vertices.data(),
+                               View.Vertices.size() * sizeof(GpuVertex));
+                if (View.MeshInstances > 0)
+                {
+                    const std::size_t InstanceBytes = std::size_t{View.MeshInstances} * sizeof(GpuMeshInstance);
+                    if (View.Scene && View.Scene->MeshInstances.size() >= View.MeshInstances)
+                    {
+                        SDL_memcpy(DynamicSlice.Mapped + View.MeshInstanceOffset, View.Scene->MeshInstances.data(),
+                                   InstanceBytes);
+                    }
+                    else
+                    {
+                        for (Uint32 Index = 0; Index < View.MeshInstances; ++Index)
+                            SDL_memcpy(DynamicSlice.Mapped + View.MeshInstanceOffset + Index * sizeof(GpuMeshInstance),
+                                       &View.Scene->MeshDraws[Index].Instance, sizeof(GpuMeshInstance));
+                    }
+                }
+                if (!View.TerrainIndices.empty())
+                    SDL_memcpy(DynamicSlice.Mapped + View.TerrainIndexByteOffset, View.TerrainIndices.data(),
+                               View.TerrainIndices.size() * sizeof(uint32_t));
+            }
+            if (DynamicSlice.Persistent)
+            {
+                if (!Gpu.FinishDynamicUpload(DynamicSlice, static_cast<Uint32>(DynamicBytes), Cmd, nullptr))
+                    return false;
+            }
+            else
+            {
+                Gpu.UnmapDynamicUpload(DynamicSlice);
+            }
         }
-        SDL_UnmapGPUTransferBuffer(Gpu.GpuDevice(), Gpu.GpuTransferBuffer());
+
+        const bool NeedsCopyPass = StaticBytes > 0 || (DynamicBytes > 0 && !DynamicSlice.Persistent);
+        if (!NeedsCopyPass)
+            return true;
+
+        SDL_GPUTransferBuffer* StaticTransfer = nullptr;
+        if (StaticBytes > 0)
+        {
+            StaticTransfer = StaticUploadTransferBuffer(StaticBytes);
+            if (!StaticTransfer)
+                return false;
+            auto* StaticMapped =
+                static_cast<std::byte*>(SDL_MapGPUTransferBuffer(Gpu.GpuDevice(), StaticTransfer, true));
+            if (!StaticMapped)
+                return false;
+            std::size_t StageOffset = 0;
+            StagePendingStaticTerrains(StaticMapped, StageOffset);
+            StagePendingGpuMeshes(StaticMapped, StageOffset);
+            StagePendingShadowVolumes(StaticMapped, StageOffset);
+            SDL_UnmapGPUTransferBuffer(Gpu.GpuDevice(), StaticTransfer);
+        }
+
+        Gpu.BeginPassTiming(Cmd, "Copy");
         SDL_GPUCopyPass* Copy = SDL_BeginGPUCopyPass(Cmd);
         if (!Copy)
+        {
+            Gpu.CancelPassTiming(Cmd);
             return false;
-        SDL_GPUTransferBufferLocation Source{Gpu.GpuTransferBuffer(), 0};
-        SDL_GPUBufferRegion Destination{Gpu.GpuVertexBuffer(), 0, static_cast<Uint32>(Bytes)};
-        SDL_UploadToGPUBuffer(Copy, &Source, &Destination, true);
+        }
+        ++Current_.CopyPasses;
+
+        if (StaticBytes > 0)
+        {
+            std::size_t EncodeOffset = 0;
+            EncodePendingStaticTerrains(Copy, StaticTransfer, EncodeOffset);
+            EncodePendingGpuMeshes(Copy, StaticTransfer, EncodeOffset);
+            EncodePendingShadowVolumes(Copy, StaticTransfer, EncodeOffset);
+        }
+        bool DynamicOk = true;
+        if (DynamicBytes > 0 && !DynamicSlice.Persistent)
+            DynamicOk = Gpu.FinishDynamicUpload(DynamicSlice, static_cast<Uint32>(DynamicBytes), Cmd, Copy);
         SDL_EndGPUCopyPass(Copy);
-        return true;
+        return DynamicOk;
     }
 
     bool RendererSystem::RecordPreparedView(const RenderView& View, const GpuRenderTarget& Target,
@@ -631,6 +763,16 @@ namespace dbc
         const auto ClearColor = Geometry.ClearColor;
         const bool HasReflection = Geometry.HasReflection;
         const bool HasShadow = Geometry.HasShadow;
+        const bool NeedsDepthStore = HasShadow || HasReflection;
+        SDL_GPUTexture* const DepthTexture =
+            K.Gpu().ResolveDepthTargetForPass(Target.Depth, Target.Width, Target.Height, NeedsDepthStore);
+        if (!DepthTexture)
+        {
+            ReportRenderError("storable depth target allocation failed");
+            Frame.HasErrors = true;
+            return false;
+        }
+
         SDL_GPUColorTargetInfo ColorTarget{};
         ColorTarget.texture = Target.Color;
         ColorTarget.clear_color = ClearColor;
@@ -653,20 +795,22 @@ namespace dbc
         memcpy(PerspUbo.ViewProj, &ProjPersp[0][0], 64);
         memcpy(PerspUboAdditive.ViewProj, &ProjPerspAdditive[0][0], 64);
         memcpy(OrthoUbo.ViewProj, &ProjOrtho[0][0], 64);
-
-        SDL_PushGPUVertexUniformData(Cmd, 0, &PerspUbo, sizeof(GpuVertexUniforms));
-        // Slot 1 is the model-view matrix: identity for view-space vertices, the view for static terrain and GPU
-        // meshes.
         const glm::mat4 IdentityModelView(1.0f);
-        SDL_PushGPUVertexUniformData(Cmd, 1, &IdentityModelView[0][0], sizeof(glm::mat4));
 
-        GpuFragmentUniforms FragUbo = dbc::BuildFragmentUniforms(K);
+        const GpuFragmentUniforms FragUbo = dbc::BuildFragmentUniforms(K, true);
         GpuFragmentUniforms FragUbo2d = FragUbo;
         FragUbo2d.Flags[1] = 0.0f;
-        SDL_PushGPUFragmentUniformData(Cmd, 0, &FragUbo, sizeof(GpuFragmentUniforms));
+        std::optional<GpuFragmentUniforms> FragUboEffect;
+        std::optional<GpuFragmentUniforms> FragUboEffect2d;
+        if (Geometry.HasCustomEffects)
+        {
+            FragUboEffect = dbc::BuildFragmentUniforms(K, false);
+            FragUboEffect2d = *FragUboEffect;
+            FragUboEffect2d->Flags[1] = 0.0f;
+        }
 
         SDL_GPUDepthStencilTargetInfo DepthTarget{};
-        DepthTarget.texture = Target.Depth;
+        DepthTarget.texture = DepthTexture;
         DepthTarget.clear_depth = 1.0f;
         DepthTarget.load_op = SDL_GPU_LOADOP_CLEAR;
         DepthTarget.store_op = HasShadow ? SDL_GPU_STOREOP_STORE : SDL_GPU_STOREOP_DONT_CARE;
@@ -678,24 +822,30 @@ namespace dbc
         DepthTarget.layer = static_cast<Uint8>(Target.DepthLayer);
 
         bool FailedEffectBatches = false;
-        for (const GpuBatch& Batch : Batches)
+        if (Geometry.HasCustomEffects)
         {
-            if (Batch.Style.EffectId != 0 &&
-                !K.Gpu().EffectPipeline(Batch.Style.EffectId, Batch.Transparent, Batch.AlphaDepthWrite, Batch.Additive,
-                                        Batch.Style.Wireframe, Batch.DepthTest, Batch.DepthWrite,
-                                        Batch.Style.ReflectionPass))
+            for (const GpuBatch& Batch : Batches)
             {
-                FailedEffectBatches = true;
+                if (Batch.Style.EffectId != 0 &&
+                    !K.Gpu().EffectPipeline(Batch.Style.EffectId, Batch.Transparent, Batch.AlphaDepthWrite,
+                                            Batch.Additive, Batch.Style.Wireframe, Batch.DepthTest, Batch.DepthWrite,
+                                            Batch.Style.ReflectionPass))
+                {
+                    FailedEffectBatches = true;
+                }
             }
         }
 
+        K.Gpu().BeginPassTiming(Cmd, "Scene");
         SDL_GPURenderPass* Pass = SDL_BeginGPURenderPass(Cmd, &ColorTarget, 1, &DepthTarget);
         if (!Pass)
         {
+            K.Gpu().CancelPassTiming(Cmd);
             K.Renderer().ReportRenderError("SDL_BeginGPURenderPass failed");
             Frame.HasErrors = true;
             return false;
         }
+        ++Current_.RenderPasses;
 
         const auto ApplyCameraViewport = [&](SDL_GPURenderPass* RenderPass)
         {
@@ -708,11 +858,57 @@ namespace dbc
         if (HasReflection)
             SDL_SetGPUStencilReference(Pass, 1);
 
+        // Pass-wide GPU binding state cache: eliminates redundant pipeline, buffer, sampler and uniform binds.
+        struct PassState
+        {
+            SDL_GPUGraphicsPipeline* Pipeline = nullptr;
+            SDL_GPUBuffer* Vb0 = nullptr;
+            Uint32 Vb0Offset = 0;
+            SDL_GPUBuffer* Vb1 = nullptr;
+            Uint32 Vb1Offset = 0;
+            SDL_GPUBuffer* Ib = nullptr;
+            Uint32 IbOffset = 0;
+            int ModelViewMode = -1; // -1 unset, 0 identity, 1 world
+            const GpuVertexUniforms* VertexUbo = nullptr;
+            bool FragUboValid = false;
+            bool FragIs2d = false;
+            bool FragFog = true;
+            bool FragBlackFog = false;
+            bool FragAmbient = true;
+            bool StageUniformsValid = false;
+            GpuTextureStageUniforms StageUniforms{};
+            bool MaterialUniformsValid = false;
+            GpuMaterialUniforms MaterialUniforms{};
+            Uint32 SamplerCount = 0;
+            std::array<SDL_GPUTextureSamplerBinding, 9> Samplers{};
+            int BoundUniformEffect = 0;
+
+            void ResetForNewPass()
+            {
+                Pipeline = nullptr;
+                Vb0 = nullptr;
+                Vb0Offset = 0;
+                Vb1 = nullptr;
+                Vb1Offset = 0;
+                Ib = nullptr;
+                IbOffset = 0;
+                ModelViewMode = -1;
+                VertexUbo = nullptr;
+                FragUboValid = false;
+                StageUniformsValid = false;
+                MaterialUniformsValid = false;
+                SamplerCount = 0;
+                BoundUniformEffect = 0;
+            }
+        } State;
+
         // The Metal backend dereferences the texture and the sampler it is handed
         // without checking either, so a batch that has no texture is dropped
         // rather than bound, and a missing sampler cancels the textured passes.
         bool SkippedUntexturedBatches = false;
         SDL_GPUSampler* const Sampler = K.Gpu().GpuSampler();
+        SDL_GPUBuffer* const DynamicBuffer =
+            Geometry.DynamicBuffer ? Geometry.DynamicBuffer : K.Gpu().GpuVertexBuffer();
         // Static terrain can be the only 3D content, with no per-frame vertices at all.
         const bool HasGeometry = !Vertices.empty() || !Geometry.TerrainIndices.empty() || Geometry.MeshInstances != 0;
         if (!Sampler && HasGeometry)
@@ -721,18 +917,103 @@ namespace dbc
         }
         if (HasGeometry && Sampler)
         {
-            SDL_GPUBufferBinding VertexBinding{};
-            VertexBinding.buffer = K.Gpu().GpuVertexBuffer();
-            VertexBinding.offset = Geometry.VertexOffset;
-            const auto BindSharedVertices = [&](SDL_GPURenderPass* RenderPass)
+            const auto BindPipelineCached = [&](SDL_GPUGraphicsPipeline* Pipeline)
             {
-                if (!Vertices.empty() && VertexBinding.buffer)
-                    SDL_BindGPUVertexBuffers(RenderPass, 0, &VertexBinding, 1);
+                if (Pipeline != State.Pipeline)
+                {
+                    State.Pipeline = Pipeline;
+                    SDL_BindGPUGraphicsPipeline(Pass, Pipeline);
+                    ++Current_.PipelineBinds;
+                }
             };
-            BindSharedVertices(Pass);
+            const auto PushVertexUboCached = [&](const GpuVertexUniforms* Ubo)
+            {
+                if (Ubo != State.VertexUbo)
+                {
+                    State.VertexUbo = Ubo;
+                    SDL_PushGPUVertexUniformData(Cmd, 0, Ubo, sizeof(GpuVertexUniforms));
+                    ++Current_.UniformPushes;
+                }
+            };
+            const auto PushModelViewCached = [&](int Mode)
+            {
+                if (Mode != State.ModelViewMode)
+                {
+                    State.ModelViewMode = Mode;
+                    const glm::mat4& Matrix = Mode == 1 ? View.WorldToView : IdentityModelView;
+                    SDL_PushGPUVertexUniformData(Cmd, 1, &Matrix[0][0], sizeof(glm::mat4));
+                    ++Current_.UniformPushes;
+                }
+            };
+            const auto BindVb0Cached = [&](SDL_GPUBuffer* Buffer, Uint32 Offset)
+            {
+                if (Buffer != State.Vb0 || Offset != State.Vb0Offset)
+                {
+                    const SDL_GPUBufferBinding Binding{Buffer, Offset};
+                    SDL_BindGPUVertexBuffers(Pass, 0, &Binding, 1);
+                    State.Vb0 = Buffer;
+                    State.Vb0Offset = Offset;
+                }
+            };
+            const auto BindVb01Cached = [&](SDL_GPUBuffer* Buf0, Uint32 Off0, SDL_GPUBuffer* Buf1, Uint32 Off1)
+            {
+                const bool Need0 = Buf0 != State.Vb0 || Off0 != State.Vb0Offset;
+                const bool Need1 = Buf1 != State.Vb1 || Off1 != State.Vb1Offset;
+                if (Need0 && Need1)
+                {
+                    const SDL_GPUBufferBinding Bindings[2]{{Buf0, Off0}, {Buf1, Off1}};
+                    SDL_BindGPUVertexBuffers(Pass, 0, Bindings, 2);
+                    State.Vb0 = Buf0;
+                    State.Vb0Offset = Off0;
+                    State.Vb1 = Buf1;
+                    State.Vb1Offset = Off1;
+                }
+                else if (Need0)
+                {
+                    BindVb0Cached(Buf0, Off0);
+                }
+                else if (Need1)
+                {
+                    const SDL_GPUBufferBinding Binding{Buf1, Off1};
+                    SDL_BindGPUVertexBuffers(Pass, 1, &Binding, 1);
+                    State.Vb1 = Buf1;
+                    State.Vb1Offset = Off1;
+                }
+            };
+            const auto BindIbCached = [&](SDL_GPUBuffer* Buffer, Uint32 Offset)
+            {
+                if (Buffer != State.Ib || Offset != State.IbOffset)
+                {
+                    const SDL_GPUBufferBinding Binding{Buffer, Offset};
+                    SDL_BindGPUIndexBuffer(Pass, &Binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                    State.Ib = Buffer;
+                    State.IbOffset = Offset;
+                }
+            };
+            const auto ResolveSampler = [&](int AddressMode, bool Filter, int SurfaceMipMode) -> SDL_GPUSampler*
+            {
+                const int MipMode = K.Renderer().ResolveMipmapMode(SurfaceMipMode);
+                return !K.Renderer().HasMipmapModeOverride() && AddressMode == 0 && MipMode == 2
+                           ? (Filter ? K.Gpu().GpuSampler() : K.Gpu().GpuSamplerNearest())
+                           : K.Gpu().SurfaceSampler(AddressMode, Filter, MipMode);
+            };
+            const auto BuildAdjustedFragUbo = [](const GpuFragmentUniforms& Base, const GpuFragmentUniforms& Base2d,
+                                                 bool Is2d, bool Fog, bool BlackFog, bool Ambient)
+            {
+                GpuFragmentUniforms Out = Is2d ? Base2d : Base;
+                if (!Fog)
+                    Out.Flags[1] = 0.0f;
+                if (BlackFog)
+                {
+                    Out.FogColorDist[0] = 0.0f;
+                    Out.FogColorDist[1] = 0.0f;
+                    Out.FogColorDist[2] = 0.0f;
+                }
+                if (!Ambient)
+                    Out.AmbientColor[3] = 0.0f;
+                return Out;
+            };
 
-            // One batch loop serves the three passes. A batch's SurfaceStyle picks the line-fill
-            // pipeline variant, the point sampler, and a uniform copy without fog or ambient.
             const auto DrawBatches = [&](SDL_GPUGraphicsPipeline* FillPipeline, SDL_GPUGraphicsPipeline* WirePipeline,
                                          const GpuVertexUniforms& WorldUbo, auto&& Selects, bool ForcePipeline = false)
             {
@@ -740,23 +1021,6 @@ namespace dbc
                     return;
                 if (!WirePipeline)
                     WirePipeline = FillPipeline;
-                bool CurrentIs2d = false;
-                SurfaceStyle CurrentStyle{};
-                SDL_GPUGraphicsPipeline* BoundPipeline = nullptr;
-                // A mesh leaves its buffers and transforms bound until a batch of shared vertices needs them back.
-                bool MeshStateBound = false;
-                bool MaterialUniformsBound = false;
-                const auto RestoreSharedState = [&]
-                {
-                    SDL_PushGPUVertexUniformData(Cmd, 1, &IdentityModelView[0][0], sizeof(glm::mat4));
-                    BindSharedVertices(Pass);
-                    MeshStateBound = false;
-                };
-                int BoundUniformEffect = 0;
-                const GpuVertexUniforms* CurrentVertexUniforms = &WorldUbo;
-                GpuFragmentUniforms CurrentFragmentUniforms = FragUbo;
-                SDL_PushGPUVertexUniformData(Cmd, 0, &WorldUbo, sizeof(GpuVertexUniforms));
-                SDL_PushGPUFragmentUniformData(Cmd, 0, &FragUbo, sizeof(GpuFragmentUniforms));
                 for (const GpuBatch& Batch : Batches)
                 {
                     if (!Selects(Batch))
@@ -765,124 +1029,189 @@ namespace dbc
                     const bool ShadowOverlay = Batch.Style.ShadowOverlay;
                     const bool StencilTest = Batch.Style.ReflectionPass || Batch.Style.ReflectionOverlay;
                     const int BatchEffect = MaskBatch || ShadowOverlay || ForcePipeline ? 0 : Batch.Style.EffectId;
-                    bool StandardUniformsChanged = false;
-                    if (Batch.Is2d != CurrentIs2d)
-                    {
-                        CurrentIs2d = Batch.Is2d;
-                        CurrentVertexUniforms = CurrentIs2d ? &OrthoUbo : &WorldUbo;
-                        SDL_PushGPUVertexUniformData(Cmd, 0, CurrentVertexUniforms, sizeof(GpuVertexUniforms));
-                        CurrentStyle = {};
-                        CurrentFragmentUniforms = CurrentIs2d ? FragUbo2d : FragUbo;
-                        SDL_PushGPUFragmentUniformData(Cmd, 0, &CurrentFragmentUniforms,
-                                                       sizeof(CurrentFragmentUniforms));
-                        StandardUniformsChanged = true;
-                    }
-                    const bool UniformsDiffer =
-                        Batch.Style.Fog != CurrentStyle.Fog || Batch.Style.BlackFog != CurrentStyle.BlackFog ||
-                        Batch.Style.Ambient != CurrentStyle.Ambient || Batch.Style.EffectId != CurrentStyle.EffectId;
-                    if (UniformsDiffer)
-                    {
-                        CurrentStyle = Batch.Style;
-                        CurrentFragmentUniforms = CurrentIs2d ? FragUbo2d : FragUbo;
-                        if (!Batch.Style.Fog)
-                            CurrentFragmentUniforms.Flags[1] = 0.0f;
-                        if (Batch.Style.BlackFog)
-                        {
-                            CurrentFragmentUniforms.FogColorDist[0] = 0.0f;
-                            CurrentFragmentUniforms.FogColorDist[1] = 0.0f;
-                            CurrentFragmentUniforms.FogColorDist[2] = 0.0f;
-                        }
-                        if (!Batch.Style.Ambient)
-                            CurrentFragmentUniforms.AmbientColor[3] = 0.0f;
-                        SDL_PushGPUFragmentUniformData(Cmd, 0, &CurrentFragmentUniforms,
-                                                       sizeof(CurrentFragmentUniforms));
-                        StandardUniformsChanged = true;
-                    }
-                    SDL_GPUGraphicsPipeline* Pipeline = Batch.Style.Wireframe ? WirePipeline : FillPipeline;
-                    if (ForcePipeline)
-                    {
-                        Pipeline = FillPipeline;
-                    }
-                    else if (MaskBatch)
-                    {
-                        Pipeline = K.Gpu().ReflectionMaskPipeline();
-                    }
-                    else if (ShadowOverlay)
-                    {
-                        Pipeline = K.Gpu().ShadowOverlayPipeline();
-                    }
-                    else if (Batch.MatrixGhostMode >= 0)
-                    {
-                        Pipeline = K.Gpu().SurfaceGhostPipeline(Batch.MatrixGhostMode, Batch.Style.Wireframe,
-                                                                Batch.DepthWrite, Batch.DepthTest, StencilTest);
-                        if (!Pipeline)
-                            continue;
-                    }
-                    else if (Batch.Style.EffectId != 0)
-                    {
-                        Pipeline = K.Gpu().EffectPipeline(Batch.Style.EffectId, Batch.Transparent,
-                                                          Batch.AlphaDepthWrite, Batch.Additive, Batch.Style.Wireframe,
-                                                          Batch.DepthTest, Batch.DepthWrite, StencilTest);
-                        if (!Pipeline)
-                            continue;
-                    }
-                    else
-                    {
-                        Pipeline = K.Gpu().SurfacePipeline(Batch.Transparent, Batch.AlphaDepthWrite, Batch.Additive,
-                                                           Batch.Style.Wireframe, Batch.DepthTest, Batch.DepthWrite,
-                                                           StencilTest);
-                    }
+                    const bool BatchSimple = Batch.Style.IsSimpleSingleStage();
+                    const bool NoDiscard = Batch.OpaqueAlpha && !Batch.Transparent && !Batch.AlphaDepthWrite &&
+                                           !Batch.Additive && Batch.MatrixGhostMode < 0 &&
+                                           Batch.Style.AlphaTestThreshold <= 0.0f && Batch.Style.AlphaOverride < 0.0f;
+
+                    SDL_GPUGraphicsPipeline* Pipeline = nullptr;
+                    bool UsesSimpleFrag = false;
                     if (Batch.MeshDraw)
                     {
                         // Meshes are never drawn with the reflection passes, which alone force a pipeline.
                         if (ForcePipeline)
                             continue;
-                        Pipeline = K.Gpu().MeshPipeline(Batch.MeshDraw->Cull, Batch.Style.Wireframe);
+                        Pipeline = K.Gpu().MeshPipeline(Batch.MeshDraw->Cull, Batch.Style.Wireframe, BatchSimple,
+                                                        NoDiscard);
+                        UsesSimpleFrag = BatchSimple;
                     }
                     else if (Batch.StaticVertices)
-                        Pipeline = ForcePipeline ? K.Gpu().TerrainDepthPipeline()
-                                                 : K.Gpu().TerrainPipeline(Batch.Style.Wireframe);
+                    {
+                        if (ForcePipeline)
+                        {
+                            Pipeline = K.Gpu().TerrainDepthPipeline();
+                            UsesSimpleFrag = false;
+                        }
+                        else
+                        {
+                            const bool TerrainSimple = BatchSimple && NoDiscard;
+                            Pipeline = K.Gpu().TerrainPipeline(Batch.Style.Wireframe, TerrainSimple, NoDiscard);
+                            UsesSimpleFrag = TerrainSimple;
+                        }
+                    }
+                    else if (ForcePipeline)
+                    {
+                        Pipeline = FillPipeline;
+                        UsesSimpleFrag = false;
+                    }
+                    else if (MaskBatch)
+                    {
+                        Pipeline = K.Gpu().ReflectionMaskPipeline();
+                        UsesSimpleFrag = false;
+                    }
+                    else if (ShadowOverlay)
+                    {
+                        Pipeline = K.Gpu().ShadowOverlayPipeline();
+                        UsesSimpleFrag = true;
+                    }
+                    else if (Batch.MatrixGhostMode >= 0)
+                    {
+                        if (Batch.MatrixGhostMode > 4)
+                            continue;
+                        PipelineKey Key{};
+                        Key.Shader = BatchSimple ? PipelineShader::TriSimple : PipelineShader::TriFull;
+                        Key.Blend =
+                            static_cast<PipelineBlend>(static_cast<int>(PipelineBlend::Ghost0) + Batch.MatrixGhostMode);
+                        Key.Stencil = StencilTest ? PipelineStencilMode::ReflectionTest : PipelineStencilMode::None;
+                        Key.Wireframe = Batch.Style.Wireframe;
+                        Key.DepthTest = Batch.DepthTest;
+                        Key.DepthWrite = Batch.DepthWrite;
+                        Pipeline = K.Gpu().GetPipeline(Key);
+                        UsesSimpleFrag = BatchSimple;
+                    }
+                    else if (BatchEffect != 0)
+                    {
+                        Pipeline = K.Gpu().EffectPipeline(BatchEffect, Batch.Transparent, Batch.AlphaDepthWrite,
+                                                          Batch.Additive, Batch.Style.Wireframe, Batch.DepthTest,
+                                                          Batch.DepthWrite, StencilTest);
+                        UsesSimpleFrag = false;
+                    }
+                    else
+                    {
+                        PipelineKey Key{};
+                        Key.Shader = BatchSimple
+                                         ? (NoDiscard ? PipelineShader::TriSimpleOpaque : PipelineShader::TriSimple)
+                                         : (NoDiscard ? PipelineShader::TriOpaque : PipelineShader::TriFull);
+                        Key.Blend = Batch.Additive
+                                        ? PipelineBlend::Additive
+                                        : ((Batch.Transparent || Batch.AlphaDepthWrite) ? PipelineBlend::Alpha
+                                                                                        : PipelineBlend::Opaque);
+                        Key.Stencil = StencilTest ? PipelineStencilMode::ReflectionTest : PipelineStencilMode::None;
+                        Key.Wireframe = Batch.Style.Wireframe;
+                        Key.DepthTest = Batch.DepthTest;
+                        Key.DepthWrite = Batch.DepthWrite;
+                        Pipeline = K.Gpu().GetPipeline(Key);
+                        UsesSimpleFrag = BatchSimple;
+                    }
                     if (!Pipeline)
                         continue;
-                    if (Pipeline != BoundPipeline)
-                    {
-                        BoundPipeline = Pipeline;
-                        SDL_BindGPUGraphicsPipeline(Pass, Pipeline);
-                    }
-                    if (BatchEffect != 0 && (BatchEffect != BoundUniformEffect || StandardUniformsChanged))
-                    {
-                        K.Gpu().PushEffectUniformData(Cmd, BatchEffect, *CurrentVertexUniforms,
-                                                      CurrentFragmentUniforms);
-                    }
-                    else if (BatchEffect == 0 && BoundUniformEffect != 0)
-                    {
-                        SDL_PushGPUVertexUniformData(Cmd, 0, CurrentVertexUniforms, sizeof(GpuVertexUniforms));
-                        SDL_PushGPUFragmentUniformData(Cmd, 0, &CurrentFragmentUniforms,
-                                                       sizeof(CurrentFragmentUniforms));
-                    }
-                    BoundUniformEffect = BatchEffect;
 
-                    if (BatchEffect == 0)
+                    // Validate stage-0 texture before mutating GPU bindings if this batch needs a sampler.
+                    const Uint32 SamplerCount =
+                        BatchEffect == 0 ? (UsesSimpleFrag ? 1u : 9u) : K.Gpu().EffectFragmentSamplerCount(BatchEffect);
+                    SDL_GPUTexture* Stage0Texture = Batch.Texture;
+                    if (SamplerCount != 0)
                     {
-                        GpuTextureStageUniforms StageUniforms{};
-                        for (std::size_t Stage = 0; Stage < Batch.Style.TextureBlendModes.size(); ++Stage)
+                        if ((ShadowOverlay || ForcePipeline) && !Stage0Texture)
+                            Stage0Texture = WhiteGpuTexture(K);
+                        if (BatchEffect != 0 && !K.Gpu().EffectUsesObjectTexture(BatchEffect))
+                            Stage0Texture = WhiteGpuTexture(K);
+                        if (!Stage0Texture)
                         {
-                            StageUniforms.Stages[Stage][0] = Batch.Style.TextureBlendModes[Stage];
-                            StageUniforms.Stages[Stage][1] = Batch.Style.TextureCubeModes[Stage] ? 1 : 0;
+                            SkippedUntexturedBatches = true;
+                            continue;
                         }
-                        StageUniforms.Stages[0][2] = Batch.Style.BuiltInEffect;
-                        SDL_PushGPUFragmentUniformData(Cmd, 1, &StageUniforms, sizeof(StageUniforms));
+                    }
 
-                        // Read by Blinn-Phong only, but the shader's slot must hold something.
-                        const bool BlinnPhong = Batch.Style.BuiltInEffect == 4;
-                        const bool Stage1Scaled = Batch.Style.Stage1UvScale[0] != 0.0f;
-                        const bool Layers = Batch.Style.BuiltInEffect == 5;
-                        if (BlinnPhong || Stage1Scaled || Layers || !MaterialUniformsBound)
+                    BindPipelineCached(Pipeline);
+
+                    const GpuVertexUniforms* TargetVertexUbo = Batch.Is2d ? &OrthoUbo : &WorldUbo;
+                    if (BatchEffect != 0)
+                    {
+                        const bool FragParamsChanged = !State.FragUboValid || State.FragIs2d != Batch.Is2d ||
+                                                       State.FragFog != Batch.Style.Fog ||
+                                                       State.FragBlackFog != Batch.Style.BlackFog ||
+                                                       State.FragAmbient != Batch.Style.Ambient;
+                        if (BatchEffect != State.BoundUniformEffect || TargetVertexUbo != State.VertexUbo ||
+                            FragParamsChanged)
                         {
+                            const GpuFragmentUniforms EffectFrag = BuildAdjustedFragUbo(
+                                *FragUboEffect, *FragUboEffect2d, Batch.Is2d, Batch.Style.Fog, Batch.Style.BlackFog,
+                                Batch.Style.Ambient);
+                            K.Gpu().PushEffectUniformData(Cmd, BatchEffect, *TargetVertexUbo, EffectFrag);
+                            ++Current_.UniformPushes;
+                            State.BoundUniformEffect = BatchEffect;
+                            State.VertexUbo = TargetVertexUbo;
+                            State.FragUboValid = true;
+                            State.FragIs2d = Batch.Is2d;
+                            State.FragFog = Batch.Style.Fog;
+                            State.FragBlackFog = Batch.Style.BlackFog;
+                            State.FragAmbient = Batch.Style.Ambient;
+                            State.StageUniformsValid = false;
+                            State.MaterialUniformsValid = false;
+                        }
+                    }
+                    else
+                    {
+                        if (State.BoundUniformEffect != 0)
+                        {
+                            State.BoundUniformEffect = 0;
+                            State.VertexUbo = nullptr;
+                            State.FragUboValid = false;
+                            State.StageUniformsValid = false;
+                            State.MaterialUniformsValid = false;
+                        }
+                        PushVertexUboCached(TargetVertexUbo);
+                        const bool FragParamsChanged = !State.FragUboValid || State.FragIs2d != Batch.Is2d ||
+                                                       State.FragFog != Batch.Style.Fog ||
+                                                       State.FragBlackFog != Batch.Style.BlackFog ||
+                                                       State.FragAmbient != Batch.Style.Ambient;
+                        if (FragParamsChanged)
+                        {
+                            const GpuFragmentUniforms CurrentFrag =
+                                BuildAdjustedFragUbo(FragUbo, FragUbo2d, Batch.Is2d, Batch.Style.Fog,
+                                                     Batch.Style.BlackFog, Batch.Style.Ambient);
+                            SDL_PushGPUFragmentUniformData(Cmd, 0, &CurrentFrag, sizeof(CurrentFrag));
+                            ++Current_.UniformPushes;
+                            State.FragUboValid = true;
+                            State.FragIs2d = Batch.Is2d;
+                            State.FragFog = Batch.Style.Fog;
+                            State.FragBlackFog = Batch.Style.BlackFog;
+                            State.FragAmbient = Batch.Style.Ambient;
+                        }
+
+                        if (!UsesSimpleFrag)
+                        {
+                            GpuTextureStageUniforms StageUniforms{};
+                            for (std::size_t Stage = 0; Stage < Batch.Style.TextureBlendModes.size(); ++Stage)
+                            {
+                                StageUniforms.Stages[Stage][0] = Batch.Style.TextureBlendModes[Stage];
+                                StageUniforms.Stages[Stage][1] = Batch.Style.TextureCubeModes[Stage] ? 1 : 0;
+                            }
+                            StageUniforms.Stages[0][2] = Batch.Style.BuiltInEffect;
+                            if (!State.StageUniformsValid ||
+                                std::memcmp(&StageUniforms, &State.StageUniforms, sizeof(StageUniforms)) != 0)
+                            {
+                                SDL_PushGPUFragmentUniformData(Cmd, 1, &StageUniforms, sizeof(StageUniforms));
+                                ++Current_.UniformPushes;
+                                State.StageUniforms = StageUniforms;
+                                State.StageUniformsValid = true;
+                            }
+
                             GpuMaterialUniforms Material{};
                             Material.Params[2] = Batch.Style.Stage1UvScale[0];
                             Material.Params[3] = Batch.Style.Stage1UvScale[1];
-                            if (Layers)
+                            if (Batch.Style.BuiltInEffect == 5)
                             {
                                 for (int Index = 0; Index < 4; ++Index)
                                 {
@@ -897,7 +1226,7 @@ namespace dbc
                                 Material.ViewToWorld[1][2] = Up.z;
                                 Material.ViewToWorld[1][3] = -glm::dot(Up, glm::vec3(View.WorldToView[3]));
                             }
-                            if (BlinnPhong)
+                            if (Batch.Style.BuiltInEffect == 4)
                             {
                                 // The rotation's inverse is its transpose, mirrored reflection views included.
                                 for (int Row = 0; Row < 3; ++Row)
@@ -907,107 +1236,97 @@ namespace dbc
                                 Material.Params[0] = Batch.AuxiliaryTextures[0] ? 1.0f : 0.0f;
                                 Material.Params[1] = Batch.CubeTexture ? Batch.Style.CubeLevels : 0.0f;
                             }
-                            SDL_PushGPUFragmentUniformData(Cmd, 2, &Material, sizeof(Material));
-                            // A scale must not reach the batches after this one.
-                            MaterialUniformsBound = !Stage1Scaled;
+                            if (!State.MaterialUniformsValid ||
+                                std::memcmp(&Material, &State.MaterialUniforms, sizeof(Material)) != 0)
+                            {
+                                SDL_PushGPUFragmentUniformData(Cmd, 2, &Material, sizeof(Material));
+                                ++Current_.UniformPushes;
+                                State.MaterialUniforms = Material;
+                                State.MaterialUniformsValid = true;
+                            }
                         }
                     }
 
-                    // The reflection mask writes no colour, but its fragment shader samples like any other.
-                    const Uint32 SamplerCount = BatchEffect == 0 ? 9 : K.Gpu().EffectFragmentSamplerCount(BatchEffect);
-                    if (SamplerCount != 0)
+                    if (SamplerCount == 1u)
                     {
-                        SDL_GPUTexture* Texture = Batch.Texture;
-                        if ((ShadowOverlay || ForcePipeline) && !Texture)
-                            Texture = WhiteGpuTexture(K);
-                        if (BatchEffect != 0 && !K.Gpu().EffectUsesObjectTexture(BatchEffect))
-                            Texture = WhiteGpuTexture(K);
-                        if (!Texture)
+                        const SDL_GPUTextureSamplerBinding Binding{
+                            Stage0Texture,
+                            ResolveSampler(Batch.Style.TextureAddressModes[0], Batch.Style.Filter,
+                                           Batch.Style.TextureMipModes[0])};
+                        if (State.SamplerCount != 1u || State.Samplers[0].texture != Binding.texture ||
+                            State.Samplers[0].sampler != Binding.sampler)
                         {
-                            SkippedUntexturedBatches = true;
-                            continue;
+                            SDL_BindGPUFragmentSamplers(Pass, 0, &Binding, 1);
+                            ++Current_.SamplerBinds;
+                            State.Samplers[0] = Binding;
+                            State.SamplerCount = 1u;
                         }
-                        if (BatchEffect == 0)
+                    }
+                    else if (SamplerCount == 9u)
+                    {
+                        std::array<SDL_GPUTextureSamplerBinding, 9> Bindings{};
+                        SDL_GPUTexture* const WhiteTex = WhiteGpuTexture(K);
+                        for (std::size_t Stage = 0; Stage < 8; ++Stage)
                         {
-                            SDL_GPUTextureSamplerBinding Bindings[9]{};
-                            for (std::size_t Stage = 0; Stage < 8; ++Stage)
-                            {
-                                Bindings[Stage].texture = Stage == 0 ? Texture
-                                                                     : (Batch.AuxiliaryTextures[Stage - 1]
-                                                                            ? Batch.AuxiliaryTextures[Stage - 1]
-                                                                            : WhiteGpuTexture(K));
-                                const int AddressMode = Batch.Style.TextureAddressModes[Stage];
-                                const int MipMode = K.Renderer().ResolveMipmapMode(Batch.Style.TextureMipModes[Stage]);
-                                Bindings[Stage].sampler =
-                                    !K.Renderer().HasMipmapModeOverride() && AddressMode == 0 && MipMode == 2
-                                        ? (Batch.Style.Filter ? K.Gpu().GpuSampler() : K.Gpu().GpuSamplerNearest())
-                                        : K.Gpu().SurfaceSampler(AddressMode, Batch.Style.Filter, MipMode);
-                            }
-                            Bindings[8].texture = Batch.CubeTexture ? Batch.CubeTexture : K.Gpu().WhiteCubeGpuTexture();
-                            if (!K.Renderer().HasMipmapModeOverride())
-                            {
-                                Bindings[8].sampler =
-                                    Batch.Style.Filter ? K.Gpu().GpuSampler() : K.Gpu().GpuSamplerNearest();
-                            }
-                            else
-                            {
-                                const int CubeMipMode = K.Renderer().ResolveMipmapMode(Batch.Style.TextureMipModes[0]);
-                                Bindings[8].sampler = K.Gpu().SurfaceSampler(0, Batch.Style.Filter, CubeMipMode);
-                            }
-                            SDL_BindGPUFragmentSamplers(Pass, 0, Bindings, 9);
+                            Bindings[Stage].texture = Stage == 0 ? Stage0Texture
+                                                                 : (Batch.AuxiliaryTextures[Stage - 1]
+                                                                        ? Batch.AuxiliaryTextures[Stage - 1]
+                                                                        : WhiteTex);
+                            Bindings[Stage].sampler = ResolveSampler(Batch.Style.TextureAddressModes[Stage],
+                                                                     Batch.Style.Filter,
+                                                                     Batch.Style.TextureMipModes[Stage]);
+                        }
+                        Bindings[8].texture = Batch.CubeTexture ? Batch.CubeTexture : K.Gpu().WhiteCubeGpuTexture();
+                        if (!K.Renderer().HasMipmapModeOverride())
+                        {
+                            Bindings[8].sampler =
+                                Batch.Style.Filter ? K.Gpu().GpuSampler() : K.Gpu().GpuSamplerNearest();
                         }
                         else
                         {
-                            SDL_GPUTextureSamplerBinding Binding{};
-                            Binding.texture = Texture;
-                            const int AddressMode = Batch.Style.TextureAddressModes[0];
-                            const int MipMode = K.Renderer().ResolveMipmapMode(Batch.Style.TextureMipModes[0]);
-                            Binding.sampler =
-                                !K.Renderer().HasMipmapModeOverride() && AddressMode == 0 && MipMode == 2
-                                    ? (Batch.Style.Filter ? K.Gpu().GpuSampler() : K.Gpu().GpuSamplerNearest())
-                                    : K.Gpu().SurfaceSampler(AddressMode, Batch.Style.Filter, MipMode);
-                            SDL_BindGPUFragmentSamplers(Pass, 0, &Binding, 1);
+                            const int CubeMipMode = K.Renderer().ResolveMipmapMode(Batch.Style.TextureMipModes[0]);
+                            Bindings[8].sampler = K.Gpu().SurfaceSampler(0, Batch.Style.Filter, CubeMipMode);
+                        }
+                        bool Same = State.SamplerCount == 9u;
+                        for (std::size_t I = 0; Same && I < 9; ++I)
+                        {
+                            if (State.Samplers[I].texture != Bindings[I].texture ||
+                                State.Samplers[I].sampler != Bindings[I].sampler)
+                                Same = false;
+                        }
+                        if (!Same)
+                        {
+                            SDL_BindGPUFragmentSamplers(Pass, 0, Bindings.data(), 9);
+                            ++Current_.SamplerBinds;
+                            State.Samplers = Bindings;
+                            State.SamplerCount = 9u;
                         }
                     }
+
                     if (Batch.MeshDraw)
                     {
-                        // The instance records are bound at the group's first, so first_instance stays 0.
-                        const SDL_GPUBufferBinding MeshBindings[2]{
-                            {Batch.StaticVertices, 0},
-                            {VertexBinding.buffer,
-                             Geometry.MeshInstanceOffset +
-                                 Batch.FirstInstance * static_cast<Uint32>(sizeof(GpuMeshInstance))}};
-                        SDL_BindGPUVertexBuffers(Pass, 0, MeshBindings, 2);
-                        const SDL_GPUBufferBinding IndexBinding{Batch.StaticIndices, 0};
-                        SDL_BindGPUIndexBuffer(Pass, &IndexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-                        if (!MeshStateBound)
-                            SDL_PushGPUVertexUniformData(Cmd, 1, &View.WorldToView[0][0], sizeof(glm::mat4));
-                        SDL_DrawGPUIndexedPrimitives(Pass, Batch.IndexCount, Batch.InstanceCount, 0, 0, 0);
-                        MeshStateBound = true;
+                        BindVb01Cached(Batch.StaticVertices, 0, DynamicBuffer, Geometry.MeshInstanceOffset);
+                        BindIbCached(Batch.StaticIndices, 0);
+                        PushModelViewCached(1);
+                        SDL_DrawGPUIndexedPrimitives(Pass, Batch.IndexCount, Batch.InstanceCount, 0, 0,
+                                                     Batch.FirstInstance);
                         continue;
                     }
-                    if (MeshStateBound)
-                        RestoreSharedState();
                     if (!Batch.StaticVertices)
                     {
+                        PushModelViewCached(0);
+                        BindVb0Cached(DynamicBuffer, Geometry.VertexOffset);
                         SDL_DrawGPUPrimitives(Pass, Batch.VertexCount, 1, Batch.FirstVertex, 0);
                         continue;
                     }
-                    if (!TerrainIndexBuffer_ || !TerrainInstanceBuffer_)
+                    if (!DynamicBuffer || !TerrainInstanceBuffer_)
                         continue;
-                    const SDL_GPUBufferBinding TerrainBindings[2]{{Batch.StaticVertices, 0},
-                                                                  {TerrainInstanceBuffer_, 0}};
-                    SDL_BindGPUVertexBuffers(Pass, 0, TerrainBindings, 2);
-                    const SDL_GPUBufferBinding IndexBinding{TerrainIndexBuffer_, 0};
-                    SDL_BindGPUIndexBuffer(Pass, &IndexBinding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-                    SDL_PushGPUVertexUniformData(Cmd, 1, &View.WorldToView[0][0], sizeof(glm::mat4));
+                    BindVb01Cached(Batch.StaticVertices, 0, TerrainInstanceBuffer_, 0);
+                    BindIbCached(DynamicBuffer, Geometry.TerrainIndexByteOffset);
+                    PushModelViewCached(1);
                     SDL_DrawGPUIndexedPrimitives(Pass, Batch.IndexCount, 1,
                                                  Geometry.TerrainIndexOffset + Batch.FirstIndex, 0, 0);
-                    RestoreSharedState();
                 }
-                // The next batch loop starts from the shared vertices and identity transforms.
-                if (MeshStateBound)
-                    RestoreSharedState();
             };
 
             const auto DrawGroup = [&](auto&& Selects)
@@ -1085,16 +1404,19 @@ namespace dbc
                 DepthTarget.store_op = HasShadow ? SDL_GPU_STOREOP_STORE : SDL_GPU_STOREOP_DONT_CARE;
                 DepthTarget.stencil_load_op = SDL_GPU_LOADOP_LOAD;
                 DepthTarget.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+                K.Gpu().BeginPassTiming(Cmd, "Reflection");
                 Pass = SDL_BeginGPURenderPass(Cmd, &ColorTarget, 1, &DepthTarget);
                 if (!Pass)
                 {
+                    K.Gpu().CancelPassTiming(Cmd);
                     K.Renderer().ReportRenderError("reflection render pass failed");
                     Frame.HasErrors = true;
                     return false;
                 }
+                ++Current_.RenderPasses;
+                State.ResetForNewPass();
                 ApplyCameraViewport(Pass);
                 SDL_SetGPUStencilReference(Pass, 1);
-                BindSharedVertices(Pass);
                 DrawGroup(DrawReflected);
                 DrawGroup(DrawReflectionOverlay);
                 if ((Frame.HudLast || K.Draw().IsDrawToFront()) && !HasShadow)
@@ -1109,16 +1431,19 @@ namespace dbc
                 DepthTarget.store_op = SDL_GPU_STOREOP_DONT_CARE;
                 DepthTarget.stencil_load_op = SDL_GPU_LOADOP_CLEAR;
                 DepthTarget.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+                K.Gpu().BeginPassTiming(Cmd, "Shadow");
                 Pass = SDL_BeginGPURenderPass(Cmd, &ColorTarget, 1, &DepthTarget);
                 if (!Pass)
                 {
+                    K.Gpu().CancelPassTiming(Cmd);
                     K.Renderer().ReportRenderError("shadow render pass failed");
                     Frame.HasErrors = true;
                     return false;
                 }
+                ++Current_.RenderPasses;
+                State.ResetForNewPass();
                 ApplyCameraViewport(Pass);
                 SDL_SetGPUStencilReference(Pass, 0);
-                BindSharedVertices(Pass);
 
                 if (HasReflection)
                 {
@@ -1134,19 +1459,15 @@ namespace dbc
                 if (NearCapPipeline && VolumePipeline)
                 {
                     const auto NearCapIndices = static_cast<Uint32>(ShadowNearCapIndexCount_);
-                    SDL_BindGPUGraphicsPipeline(Pass, NearCapPipeline);
-                    SDL_PushGPUVertexUniformData(Cmd, 0, &PerspUbo, sizeof(GpuVertexUniforms));
-                    SDL_PushGPUVertexUniformData(Cmd, 1, &View.WorldToView[0][0], sizeof(glm::mat4));
-                    const SDL_GPUBufferBinding VolumeVertices{ShadowVertexBuffer_, 0};
-                    SDL_BindGPUVertexBuffers(Pass, 0, &VolumeVertices, 1);
-                    const SDL_GPUBufferBinding VolumeIndices{ShadowIndexBuffer_, 0};
-                    SDL_BindGPUIndexBuffer(Pass, &VolumeIndices, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                    BindPipelineCached(NearCapPipeline);
+                    PushVertexUboCached(&PerspUbo);
+                    PushModelViewCached(1);
+                    BindVb0Cached(ShadowVertexBuffer_, 0);
+                    BindIbCached(ShadowIndexBuffer_, 0);
                     SDL_DrawGPUIndexedPrimitives(Pass, NearCapIndices, 1, 0, 0, 0);
-                    SDL_BindGPUGraphicsPipeline(Pass, VolumePipeline);
+                    BindPipelineCached(VolumePipeline);
                     SDL_DrawGPUIndexedPrimitives(Pass, static_cast<Uint32>(ShadowVolumeIndexCount_) - NearCapIndices, 1,
                                                  NearCapIndices, 0, 0);
-                    SDL_PushGPUVertexUniformData(Cmd, 1, &IdentityModelView[0][0], sizeof(glm::mat4));
-                    BindSharedVertices(Pass);
                 }
                 // Each shade darkens what that many shadows overlap, counted by the stencil.
                 for (int Shade = 1; Shade <= GlobalShadowShades_; ++Shade)
@@ -1283,6 +1604,10 @@ namespace dbc
         const double DtSeconds = static_cast<double>(NowTicks - K.Core().LastRenderTicks()) / 1000.0;
         K.Core().LastRenderTicks() = NowTicks;
 
+        // Drain completed non-blocking GPU timings before starting a new timed frame.
+        while (const auto GpuMs = K.Gpu().PollFrameGpuTimeMs())
+            K.Renderer().RecordGpuTiming(*GpuMs, K.Gpu().LastPassTimings());
+
         const bool ApplyFinalColorTransform = K.Renderer().HasFinalColorTransform();
         // A headless window is never presented: every frame renders into the offscreen capture target.
         const bool Headless = K.Core().Headless();
@@ -1295,30 +1620,46 @@ namespace dbc
 
         GpuCommandBuffer Commands(Cmd);
         SDL_GPUTexture* SwapchainTexture = nullptr;
+        Uint32 SwapchainW = 0;
+        Uint32 SwapchainH = 0;
         Uint32 DrawableW = 0;
         Uint32 DrawableH = 0;
         // Where the window cannot take the display's proportions, the frame is drawn at them offscreen
         // and shown in the middle of the window, between black bands.
         SDL_Rect Shown{};
         bool Letterbox = false;
-        if (K.Core().FitsDisplay() && !Headless)
+        if (!Headless)
         {
-            int PixelWidth = 0;
-            int PixelHeight = 0;
-            if (SDL_GetWindowSizeInPixels(K.Core().Window(), &PixelWidth, &PixelHeight) && PixelWidth > 0 &&
-                PixelHeight > 0)
+            if (!Commands.AcquireSwapchain(K.Core().Window(), &SwapchainTexture, &SwapchainW, &SwapchainH))
+            {
+                DBC_LOG_WARN("SDL_WaitAndAcquireGPUSwapchainTexture failed: {}", SDL_GetError());
+                K.Renderer().ReportRenderError("SDL_WaitAndAcquireGPUSwapchainTexture failed");
+                Commands.Abandon();
+                SDL_Delay(30);
+                return;
+            }
+            if (!SwapchainTexture || SwapchainW == 0 || SwapchainH == 0)
+            {
+                DBC_LOG_DEBUG("render_scene_gpu: null swapchain texture (window minimized?)");
+                Commands.Abandon();
+                SDL_Delay(30);
+                return;
+            }
+            if (K.Core().FitsDisplay())
             {
                 const SDL_FRect Fit =
-                    FitDisplay(static_cast<float>(PixelWidth), static_cast<float>(PixelHeight),
+                    FitDisplay(static_cast<float>(SwapchainW), static_cast<float>(SwapchainH),
                                static_cast<float>(K.Core().WindowWidth()), static_cast<float>(K.Core().WindowHeight()));
                 Shown = SDL_Rect{static_cast<int>(std::lround(Fit.x)), static_cast<int>(std::lround(Fit.y)),
                                  std::max(1, static_cast<int>(std::lround(Fit.w))),
                                  std::max(1, static_cast<int>(std::lround(Fit.h)))};
                 // A pixel of rounding is not a band.
-                Letterbox = PixelWidth - Shown.w > 1 || PixelHeight - Shown.h > 1;
+                Letterbox = static_cast<int>(SwapchainW) - Shown.w > 1 || static_cast<int>(SwapchainH) - Shown.h > 1;
             }
+            DrawableW = Letterbox ? static_cast<Uint32>(Shown.w) : SwapchainW;
+            DrawableH = Letterbox ? static_cast<Uint32>(Shown.h) : SwapchainH;
         }
-        if (ApplyFinalColorTransform || Headless || Letterbox)
+        else
         {
             int PixelWidth = 0;
             int PixelHeight = 0;
@@ -1330,62 +1671,29 @@ namespace dbc
                 SDL_Delay(30);
                 return;
             }
-            DrawableW = static_cast<Uint32>(Letterbox ? Shown.w : PixelWidth);
-            DrawableH = static_cast<Uint32>(Letterbox ? Shown.h : PixelHeight);
-            if (!K.Gpu().EnsureGpuCaptureTarget(DrawableW, DrawableH))
-            {
-                K.Renderer().ReportRenderError("final color target setup failed");
-                Commands.Abandon();
-                return;
-            }
-        }
-        else
-        {
-            if (!Commands.AcquireSwapchain(K.Core().Window(), &SwapchainTexture, &DrawableW, &DrawableH))
-            {
-                DBC_LOG_WARN("SDL_WaitAndAcquireGPUSwapchainTexture failed: {}", SDL_GetError());
-                K.Renderer().ReportRenderError("SDL_WaitAndAcquireGPUSwapchainTexture failed");
-                Commands.Abandon();
-                SDL_Delay(30);
-                return;
-            }
-            if (!SwapchainTexture || DrawableW == 0 || DrawableH == 0)
-            {
-                DBC_LOG_DEBUG("render_scene_gpu: null swapchain texture (window minimized?)");
-                Commands.Abandon();
-                SDL_Delay(30);
-                return;
-            }
+            DrawableW = static_cast<Uint32>(PixelWidth);
+            DrawableH = static_cast<Uint32>(PixelHeight);
         }
 
-        // Keep WindowWidth/Height at LOGICAL window size (e.g. 640x480)
-        // so DBC programs, ortho projection, and 2D coordinates work correctly.
-        // drawable_w/h may differ on HiDPI/Retina (e.g. 1280x960 for 640x480).
-        // Only use drawable dimensions for GPU resource allocation (depth target).
-        if (!K.Gpu().EnsureGpuDepthTarget(DrawableW, DrawableH))
-        {
-            K.Renderer().ReportRenderError("EnsureGpuDepthTarget failed");
-            Commands.Abandon();
-            return;
-        }
-
-        RenderFrameState Frame = K.Renderer().PrepareFrame(DtSeconds, Retain2d);
         SDL_GPUTexture* CaptureTexture = nullptr;
         if (ApplyFinalColorTransform || OutCapture != nullptr || Headless || Letterbox)
         {
             if (!K.Gpu().EnsureGpuCaptureTarget(DrawableW, DrawableH))
             {
                 K.Renderer().ReportRenderError("capture target setup failed");
+                Commands.Abandon();
                 return;
             }
             CaptureTexture = K.Gpu().GpuCaptureTexture();
         }
-        const GpuRenderTarget Target{CaptureTexture ? CaptureTexture : SwapchainTexture,
-                                     K.Gpu().GpuDepthTexture(),
-                                     K.Gpu().GpuColorFormat(),
-                                     K.Gpu().GpuDepthFormat(),
-                                     DrawableW,
-                                     DrawableH};
+
+        RenderFrameState Frame = K.Renderer().PrepareFrame(DtSeconds, Retain2d);
+        GpuRenderTarget Target{CaptureTexture ? CaptureTexture : SwapchainTexture,
+                               nullptr,
+                               K.Gpu().GpuColorFormat(),
+                               K.Gpu().GpuDepthFormat(),
+                               DrawableW,
+                               DrawableH};
         std::vector<int> CameraIds = K.Camera().ImageCameraIds();
         const std::size_t ImageCameras = CameraIds.size();
         for (const int Id : K.Camera().ScreenCameraIds())
@@ -1393,9 +1701,13 @@ namespace dbc
         // The screen quad goes under the screen cameras. Camera zero, kept when no other reaches the screen, then
         // draws only the 2D layer.
         const bool ScreenQuad = K.Renderer().ScreenQuadActive();
-        std::vector<RenderView> Views;
-        std::vector<PreparedViewGeometry> Geometry(CameraIds.size());
-        std::vector<GpuRenderTarget> Targets;
+        auto& Views = K.Renderer().DesktopViewsPool();
+        auto& Geometry = K.Renderer().DesktopGeometryPool();
+        auto& Targets = K.Renderer().DesktopTargetsPool();
+        Views.clear();
+        Targets.clear();
+        if (Geometry.size() < CameraIds.size())
+            Geometry.resize(CameraIds.size());
         Views.reserve(CameraIds.size());
         Targets.reserve(CameraIds.size());
         // DRAW TO CAMERA names one camera; a camera SYNC MASK leaves out draws no 2D layer.
@@ -1408,6 +1720,7 @@ namespace dbc
             return K.Draw().IsDrawToFront() ? Index + 1 == CameraIds.size() : Index == ImageCameras;
         };
         bool Prepared = true;
+        bool AnyScreenNeedsDepthStore = false;
         for (std::size_t Index = 0; Prepared && Index < CameraIds.size(); ++Index)
         {
             const int Previous = K.Camera().SelectRenderCamera(CameraIds[Index]);
@@ -1439,10 +1752,47 @@ namespace dbc
                 else
                     Views.push_back(Camera);
                 Prepared = K.Renderer().BuildPreparedView(Views.back(), Geometry[Index], Frame);
+                if (Prepared && !ToImage && (Geometry[Index].HasShadow || Geometry[Index].HasReflection))
+                    AnyScreenNeedsDepthStore = true;
             }
             K.Camera().SelectRenderCamera(Previous);
         }
-        if (!Prepared || !K.Renderer().UploadPreparedViews(Geometry, Cmd))
+        if (!Prepared)
+            return;
+
+        // Allocate transient (memoryless) depth on normal frames; storable only when shadow/reflection needs it.
+        if (!K.Gpu().EnsureGpuDepthTarget(DrawableW, DrawableH, 0, AnyScreenNeedsDepthStore))
+        {
+            K.Renderer().ReportRenderError("EnsureGpuDepthTarget failed");
+            return;
+        }
+        Target.Depth = K.Gpu().GpuDepthTextureForPass(0, AnyScreenNeedsDepthStore);
+        if (!Target.Depth)
+        {
+            K.Renderer().ReportRenderError("depth target unavailable");
+            return;
+        }
+        for (std::size_t Index = ImageCameras; Index < Targets.size(); ++Index)
+            Targets[Index].Depth = Target.Depth;
+
+        struct FrameTimingGuard
+        {
+            GraphicsDeviceSystem& Gpu;
+            SDL_GPUCommandBuffer* Cmd = nullptr;
+
+            ~FrameTimingGuard()
+            {
+                if (Cmd)
+                    Gpu.CancelFrameTiming(Cmd);
+            }
+        } TimingGuard{K.Gpu(), Cmd};
+
+        const bool ManagedFrame = OutCapture == nullptr;
+        if (ManagedFrame)
+            K.Gpu().BeginFrameTiming(Cmd, true);
+
+        const std::span<PreparedViewGeometry> ActiveGeometry(Geometry.data(), CameraIds.size());
+        if (!K.Renderer().UploadPreparedViews(ActiveGeometry, Cmd, ManagedFrame))
             return;
         for (std::size_t Index = 0; Index < Views.size(); ++Index)
         {
@@ -1462,91 +1812,52 @@ namespace dbc
         bool Submitted = false;
         if (ApplyFinalColorTransform)
         {
-            Submitted = Commands.Submit();
-            if (!Submitted)
-            {
-                K.Renderer().ReportRenderError("offscreen command submission failed");
-                return;
-            }
-
             const std::array<float, 3> Scale = K.Renderer().FinalColorScale();
-            if (!K.Gpu().ApplyFinalColorScale(Scale[0], Scale[1], Scale[2]))
+            if (!Headless && OutCapture == nullptr)
             {
-                K.Renderer().ReportRenderError("final color transform failed");
-                return;
-            }
-
-            const Uint32 FinalWidth = DrawableW;
-            const Uint32 FinalHeight = DrawableH;
-            if (Headless && OutCapture == nullptr)
-            {
-                K.Renderer().FinalizeFrame(Frame);
-                return;
-            }
-            Cmd = SDL_AcquireGPUCommandBuffer(K.Gpu().GpuDevice());
-            Commands.Reset(Cmd);
-            if (!Cmd)
-            {
-                K.Renderer().ReportRenderError("final presentation command buffer failed");
-                return;
-            }
-            if (!Headless &&
-                (!Commands.AcquireSwapchain(K.Core().Window(), &SwapchainTexture, &DrawableW, &DrawableH) ||
-                 !SwapchainTexture))
-            {
-                DBC_LOG_WARN("Final presentation swapchain acquisition failed: {}", SDL_GetError());
-                K.Renderer().ReportRenderError("final presentation swapchain acquisition failed");
-                Commands.Abandon();
-                return;
-            }
-
-            SDL_GPUTexture* FinalTexture = K.Gpu().GpuFinalColorTexture();
-            if (OutCapture != nullptr)
-            {
-                *OutCapture = dbc::DownloadCapture(K, Commands, FinalTexture, SwapchainTexture, FinalWidth, FinalHeight,
-                                                   Submitted, DrawableW, DrawableH);
+                const Uint32 DstX = Letterbox ? static_cast<Uint32>(Shown.x) : 0u;
+                const Uint32 DstY = Letterbox ? static_cast<Uint32>(Shown.y) : 0u;
+                const Uint32 DstW = Letterbox ? static_cast<Uint32>(Shown.w) : SwapchainW;
+                const Uint32 DstH = Letterbox ? static_cast<Uint32>(Shown.h) : SwapchainH;
+                if (!K.Gpu().RecordFinalColorScale(Cmd, CaptureTexture, SwapchainTexture, DstX, DstY, DstW, DstH,
+                                                   Scale[0], Scale[1], Scale[2], Letterbox))
+                {
+                    K.Renderer().ReportRenderError("final color transform failed");
+                    return;
+                }
+                TimingGuard.Cmd = nullptr;
+                Submitted = K.Gpu().SubmitFrame(Commands, 0.0, false);
             }
             else
             {
-                SDL_GPUBlitInfo Blit{};
-                Blit.source.texture = FinalTexture;
-                Blit.source.w = FinalWidth;
-                Blit.source.h = FinalHeight;
-                Blit.destination.texture = SwapchainTexture;
-                Blit.destination.w = DrawableW;
-                Blit.destination.h = DrawableH;
-                Blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
-                Blit.filter = SDL_GPU_FILTER_NEAREST;
-                if (Letterbox)
+                SDL_GPUTexture* FinalTexture = K.Gpu().GpuFinalColorTexture();
+                if (!K.Gpu().RecordFinalColorScale(Cmd, CaptureTexture, FinalTexture, 0, 0, DrawableW, DrawableH,
+                                                   Scale[0], Scale[1], Scale[2], false))
                 {
-                    Blit.destination.x = static_cast<Uint32>(Shown.x);
-                    Blit.destination.y = static_cast<Uint32>(Shown.y);
-                    Blit.destination.w = static_cast<Uint32>(Shown.w);
-                    Blit.destination.h = static_cast<Uint32>(Shown.h);
-                    Blit.load_op = SDL_GPU_LOADOP_CLEAR;
-                    Blit.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 1.0f};
+                    K.Renderer().ReportRenderError("final color transform failed");
+                    return;
                 }
-                SDL_BlitGPUTexture(Cmd, &Blit);
-                Submitted = Commands.Submit();
+                if (OutCapture != nullptr)
+                {
+                    TimingGuard.Cmd = nullptr;
+                    *OutCapture = dbc::DownloadCapture(K, Commands, FinalTexture, SwapchainTexture, DrawableW,
+                                                       DrawableH, Submitted, SwapchainW, SwapchainH);
+                }
+                else
+                {
+                    TimingGuard.Cmd = nullptr;
+                    Submitted = K.Gpu().SubmitFrame(Commands, 0.0, false);
+                }
             }
         }
         else if (CaptureTexture != nullptr && OutCapture != nullptr)
         {
-            *OutCapture =
-                dbc::DownloadCapture(K, Commands, CaptureTexture, SwapchainTexture, DrawableW, DrawableH, Submitted);
+            TimingGuard.Cmd = nullptr;
+            *OutCapture = dbc::DownloadCapture(K, Commands, CaptureTexture, SwapchainTexture, DrawableW, DrawableH,
+                                               Submitted, SwapchainW, SwapchainH);
         }
         else if (Letterbox)
         {
-            Uint32 WindowW = 0;
-            Uint32 WindowH = 0;
-            if (!Commands.AcquireSwapchain(K.Core().Window(), &SwapchainTexture, &WindowW, &WindowH) ||
-                !SwapchainTexture)
-            {
-                DBC_LOG_WARN("Letterbox presentation swapchain acquisition failed: {}", SDL_GetError());
-                K.Renderer().ReportRenderError("letterbox presentation swapchain acquisition failed");
-                Commands.Abandon();
-                return;
-            }
             SDL_GPUBlitInfo Blit{};
             Blit.source.texture = CaptureTexture;
             Blit.source.w = DrawableW;
@@ -1560,17 +1871,24 @@ namespace dbc
             Blit.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 1.0f};
             Blit.filter = SDL_GPU_FILTER_LINEAR;
             SDL_BlitGPUTexture(Cmd, &Blit);
-            Submitted = Commands.Submit();
+            TimingGuard.Cmd = nullptr;
+            Submitted = K.Gpu().SubmitFrame(Commands, 0.0, false);
         }
         else
         {
-            Submitted = Commands.Submit();
+            TimingGuard.Cmd = nullptr;
+            Submitted = K.Gpu().SubmitFrame(Commands, 0.0, false);
         }
         if (!Submitted)
         {
             K.Renderer().ReportRenderError("command submission failed");
             return;
         }
+        // Release scene references held by pooled geometry so next frame's SceneForRebuild can reuse in place.
+        for (std::size_t Index = 0; Index < CameraIds.size(); ++Index)
+            Geometry[Index].Scene.reset();
+        while (const auto GpuMs = K.Gpu().PollFrameGpuTimeMs())
+            K.Renderer().RecordGpuTiming(*GpuMs, K.Gpu().LastPassTimings());
         K.Renderer().FinalizeFrame(Frame);
     }
 
@@ -1587,6 +1905,7 @@ namespace dbc
 
     RendererSystem::~RendererSystem()
     {
+        ReleaseSpaceWarpResources();
         ReleaseStaticTerrains();
         ReleaseCameraTargets();
         ReleaseGpuMeshes();
@@ -1602,6 +1921,7 @@ namespace dbc
         CachedScene_->Reflected.Clear();
         CachedScene_->Overlay.Clear();
         CachedScene_->MeshDraws.clear();
+        CachedScene_->MeshInstances.clear();
         CachedScene_->Objects = 0;
         CachedScene_->VisibleObjects = 0;
         CachedScene_->CulledObjects = 0;
@@ -1923,7 +2243,7 @@ namespace dbc
             GpuVertexUniforms Identity{};
             const glm::mat4 IdentityMatrix(1.0f);
             memcpy(Identity.ViewProj, &IdentityMatrix[0][0], sizeof(Identity.ViewProj));
-            K.Gpu().PushEffectUniformData(Cmd, EffectId, Identity, dbc::BuildFragmentUniforms(K));
+            K.Gpu().PushEffectUniformData(Cmd, EffectId, Identity, dbc::BuildFragmentUniforms(K, false));
             // The portable effect ABI gives a fragment stage one texture at most: stage 0.
             if (K.Gpu().EffectFragmentSamplerCount(EffectId) != 0)
             {

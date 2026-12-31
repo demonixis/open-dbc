@@ -47,12 +47,21 @@ namespace dbc
         const int AlphaPhase = MatrixValue.Ghost ? 2 : (MatrixValue.Transparency ? 1 : 0);
         const int GhostMode = MatrixValue.Ghost ? MatrixValue.GhostMode : -1;
         const int Priority = MatrixValue.RenderAfterObjects ? 1 : -1;
+        const uint32_t StyleHash = SurfaceStyleHash(Style);
+        const bool OpaqueAlpha = !MatrixValue.Ghost && !MatrixValue.Transparency && (!Img || !Img->HasAlpha);
         const auto FrontFacing = [&](const Vec3& A, const Vec3& B, const Vec3& C)
         {
             if (!CullBackFaces)
                 return true;
             const Vec3 Normal = Vec3Cross(Vec3Sub(C, A), Vec3Sub(B, A));
             const Vec3 Center{(A.X + B.X + C.X) / 3.0f, (A.Y + B.Y + C.Y) / 3.0f, (A.Z + B.Z + C.Z) / 3.0f};
+            if (View->StereoEyePositions)
+            {
+                const auto& Eyes = *View->StereoEyePositions;
+                const Vec3 ToLeft{Eyes[0].x - Center.X, Eyes[0].y - Center.Y, Eyes[0].z - Center.Z};
+                const Vec3 ToRight{Eyes[1].x - Center.X, Eyes[1].y - Center.Y, Eyes[1].z - Center.Z};
+                return Vec3Dot(Normal, ToLeft) > 0.0f || Vec3Dot(Normal, ToRight) > 0.0f;
+            }
             const Vec3 ToCamera{Camera.X - Center.X, Camera.Y - Center.Y, Camera.Z - Center.Z};
             return Vec3Dot(Normal, ToCamera) > 0.0f;
         };
@@ -226,19 +235,23 @@ namespace dbc
                         {
                             if (FrontFacing(P00.World, P11.World, P10.World))
                                 dbc::AppendClippedViewTriangle(K, Q0, Q2, Q1, GpuTexture, false, Tris, false, Style,
-                                                               AlphaPhase, false, 0.0f, GhostMode, Priority);
+                                                               AlphaPhase, false, 0.0f, GhostMode, Priority, true, true,
+                                                               {}, nullptr, StyleHash, OpaqueAlpha);
                             if (FrontFacing(P00.World, P01.World, P11.World))
                                 dbc::AppendClippedViewTriangle(K, Q0, Q3, Q2, GpuTexture, false, Tris, false, Style,
-                                                               AlphaPhase, false, 0.0f, GhostMode, Priority);
+                                                               AlphaPhase, false, 0.0f, GhostMode, Priority, true, true,
+                                                               {}, nullptr, StyleHash, OpaqueAlpha);
                         }
                         else
                         {
                             if (FrontFacing(P00.World, P10.World, P11.World))
                                 dbc::AppendClippedViewTriangle(K, Q0, Q1, Q2, GpuTexture, false, Tris, false, Style,
-                                                               AlphaPhase, false, 0.0f, GhostMode, Priority);
+                                                               AlphaPhase, false, 0.0f, GhostMode, Priority, true, true,
+                                                               {}, nullptr, StyleHash, OpaqueAlpha);
                             if (FrontFacing(P00.World, P11.World, P01.World))
                                 dbc::AppendClippedViewTriangle(K, Q0, Q2, Q3, GpuTexture, false, Tris, false, Style,
-                                                               AlphaPhase, false, 0.0f, GhostMode, Priority);
+                                                               AlphaPhase, false, 0.0f, GhostMode, Priority, true, true,
+                                                               {}, nullptr, StyleHash, OpaqueAlpha);
                         }
                     }
                 }
@@ -265,15 +278,18 @@ namespace dbc
         const Vec3 Camera = ActiveCameraPosition(K);
 
         std::vector<SDL_GPUTexture*> GpuTextures(Map.TextureNames.size(), nullptr);
+        std::vector<uint8_t> TextureOpaque(Map.TextureNames.size(), 1);
         for (std::size_t Index = 0; Index < Map.TextureNames.size(); ++Index)
         {
             if (Image* Img = K.ImageStoreRef().GetImage(World.TextureImage(static_cast<int>(Index))))
             {
                 GpuTextures[Index] = dbc::ImageGpuTexture(K, *Img, false);
+                TextureOpaque[Index] = Img->HasAlpha ? 0 : 1;
             }
         }
 
         const SurfaceStyle Style{};
+        const uint32_t StyleHash = SurfaceStyleHash(Style);
         for (std::size_t LeafIndex = 0; LeafIndex < Map.Leaves.size(); ++LeafIndex)
         {
             if (!Visible[LeafIndex])
@@ -293,13 +309,30 @@ namespace dbc
                 if (Polygon.Vertices.empty())
                     continue;
                 // Stored normals face open space; DBPro culled the other side except in reflections.
-                const Vec3 ToCamera = Vec3Sub(Camera, Polygon.Vertices.front().Position);
-                if (!Reflection && Vec3Dot(Polygon.Normal, ToCamera) <= 0.0f)
-                    continue;
+                if (!Reflection)
+                {
+                    if (View->StereoEyePositions)
+                    {
+                        const auto& Eyes = *View->StereoEyePositions;
+                        const Vec3& Origin = Polygon.Vertices.front().Position;
+                        const Vec3 ToLeft{Eyes[0].x - Origin.X, Eyes[0].y - Origin.Y, Eyes[0].z - Origin.Z};
+                        const Vec3 ToRight{Eyes[1].x - Origin.X, Eyes[1].y - Origin.Y, Eyes[1].z - Origin.Z};
+                        if (Vec3Dot(Polygon.Normal, ToLeft) <= 0.0f && Vec3Dot(Polygon.Normal, ToRight) <= 0.0f)
+                            continue;
+                    }
+                    else
+                    {
+                        const Vec3 ToCamera = Vec3Sub(Camera, Polygon.Vertices.front().Position);
+                        if (Vec3Dot(Polygon.Normal, ToCamera) <= 0.0f)
+                            continue;
+                    }
+                }
                 const Vec3 Normal = dbc::WorldToViewDirection(K, Polygon.Normal.X, Polygon.Normal.Y, Polygon.Normal.Z);
+                const bool PolyTexOpaque = TextureOpaque[Polygon.Texture] != 0;
                 std::array<ViewVertex, 3> Corners{};
                 for (std::size_t Index = 0; Index + 2 < Polygon.Indices.size(); Index += 3)
                 {
+                    bool VerticesOpaque = PolyTexOpaque;
                     for (std::size_t Corner = 0; Corner < 3; ++Corner)
                     {
                         const BspVertex& Source = Polygon.Vertices[Polygon.Indices[Index + Corner]];
@@ -313,13 +346,16 @@ namespace dbc
                         Target.Ny = Normal.Y;
                         Target.Nz = Normal.Z;
                         Target.Uv = SDL_FPoint{Source.U, Source.V};
+                        if (((Source.Color >> 24) & 0xFFu) < 255u)
+                            VerticesOpaque = false;
                         Target.Color = SDL_FColor{static_cast<float>((Source.Color >> 16) & 0xFFu) / 255.0f,
                                                   static_cast<float>((Source.Color >> 8) & 0xFFu) / 255.0f,
                                                   static_cast<float>(Source.Color & 0xFFu) / 255.0f,
                                                   static_cast<float>((Source.Color >> 24) & 0xFFu) / 255.0f};
                     }
                     dbc::AppendClippedViewTriangle(K, Corners[0], Corners[1], Corners[2], GpuTextures[Polygon.Texture],
-                                                   false, Tris, false, Style);
+                                                   false, Tris, false, Style, -1, false, 0.0f, -1, 0, true, true, {},
+                                                   nullptr, StyleHash, VerticesOpaque);
                 }
             }
         }

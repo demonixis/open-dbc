@@ -917,7 +917,8 @@ namespace dbc
         if (!Entry.Texture || Entry.Width != Surface->w || Entry.Height != Surface->h)
         {
             ReleaseBitmapTexture(Entry);
-            Entry.Texture = Kernel_.Gpu().CreateGpuTextureFromSurface(Surface);
+            // Bitmap 0 is always drawn 1:1 as a 2D HUD overlay and never needs mipmaps.
+            Entry.Texture = Kernel_.Gpu().CreateGpuTextureFromSurface(Surface, false);
             if (!Entry.Texture)
                 return nullptr;
             Entry.Width = Surface->w;
@@ -928,7 +929,7 @@ namespace dbc
         std::array<SDL_Rect, BitmapArea::MaximumRects> Areas{};
         const std::size_t AreaCount = Entry.Pending.Clip(*Surface, Areas);
         if (AreaCount != 0 && !Kernel_.Gpu().UpdateGpuTextureFromSurface(
-                                  Entry.Texture, Surface, std::span<const SDL_Rect>(Areas.data(), AreaCount)))
+                                  Entry.Texture, Surface, std::span<const SDL_Rect>(Areas.data(), AreaCount), false))
         {
             DBC_LOG_WARN("Bitmap {} texture update failed: {}", BitmapId, SDL_GetError());
             ReleaseBitmapTexture(Entry);
@@ -1771,17 +1772,6 @@ namespace dbc
                 *Error = std::string("Cannot retain image pixels: ") + SDL_GetError();
             return false;
         }
-        if (Kernel_.Gpu().Renderer())
-        {
-            Loaded.Texture = SDL_CreateTextureFromSurface(Kernel_.Gpu().Renderer(), Surface);
-            if (!Loaded.Texture || !SDL_SetTextureBlendMode(Loaded.Texture, SDL_BLENDMODE_BLEND))
-            {
-                if (Error)
-                    *Error = std::string("Cannot create image texture: ") + SDL_GetError();
-                DestroyImage(Loaded);
-                return false;
-            }
-        }
         Loaded.GpuTexture = Kernel_.Gpu().CreateGpuTextureFromSurface(Surface);
         if (!Loaded.GpuTexture)
         {
@@ -1972,19 +1962,9 @@ namespace dbc
             SDL_UnlockSurface(Rgba);
         }
 
-        if (Kernel_.Gpu().Renderer())
-        {
-            ImageValue.ColorKeyTexture = SDL_CreateTextureFromSurface(Kernel_.Gpu().Renderer(), Rgba);
-        }
         ImageValue.GpuColorKeyTexture = Kernel_.Gpu().CreateGpuTextureFromSurface(Rgba);
         SDL_DestroySurface(Rgba);
-        if (!ImageValue.ColorKeyTexture)
-        {
-            return ImageValue.Texture;
-        }
-
-        SDL_SetTextureBlendMode(ImageValue.ColorKeyTexture, SDL_BLENDMODE_BLEND);
-        return ImageValue.ColorKeyTexture;
+        return ImageValue.Texture;
     }
 
     // === Store image from surface ===
@@ -2041,6 +2021,8 @@ namespace dbc
                 *Error = std::string("painting failed: ") + SDL_GetError();
             return false;
         }
+        // Keep alpha metadata conservative after painting so opaque-shader selection never skips valid alpha.
+        (void)DetectSurfaceAlpha(Target->Surface, Target->HasAlpha, Target->HasPartialAlpha);
         // The keyed textures are made again on demand.
         if (Target->Texture &&
             !SDL_UpdateTexture(Target->Texture, nullptr, Target->Surface->pixels, Target->Surface->pitch))

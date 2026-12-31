@@ -378,17 +378,40 @@ namespace dbc::interpreter
                     {"objects", Last.Objects},
                     {"visible_objects", Last.VisibleObjects},
                     {"culled_objects", Last.CulledObjects},
+                    {"pipeline_binds", Last.PipelineBinds},
+                    {"sampler_binds", Last.SamplerBinds},
+                    {"uniform_pushes", Last.UniformPushes},
+                    {"copy_passes", Last.CopyPasses},
+                    {"render_passes", Last.RenderPasses},
                 };
                 Json["renderer_step_ms"] = {
                     {"build", Mean.BuildMilliseconds},     {"order", Mean.OrderMilliseconds},
                     {"convert", Mean.ConvertMilliseconds}, {"upload", Mean.UploadMilliseconds},
                     {"record", Mean.RecordMilliseconds},
                 };
+                if (Kernel->Renderer().GpuTimingSamples() > 0)
+                {
+                    Json["gpu_ms"] = Kernel->Renderer().MeanGpuMilliseconds();
+                    Json["gpu_timing_samples"] = Kernel->Renderer().GpuTimingSamples();
+                    nlohmann::ordered_json PassMs = nlohmann::ordered_json::object();
+                    for (const GpuPassTiming& Pass : Kernel->Renderer().MeanPassTimings())
+                        PassMs[std::string(Pass.Name.data())] = Pass.DurationMs;
+                    Json["gpu_pass_ms"] = std::move(PassMs);
+                }
+                else
+                {
+                    Json["gpu_ms"] = nullptr;
+                    Json["gpu_timing_samples"] = 0;
+                    Json["gpu_pass_ms"] = nlohmann::ordered_json::object();
+                }
             }
             else
             {
                 Json["renderer"] = nullptr;
                 Json["renderer_step_ms"] = nullptr;
+                Json["gpu_ms"] = nullptr;
+                Json["gpu_timing_samples"] = 0;
+                Json["gpu_pass_ms"] = nullptr;
             }
             return Json;
         }

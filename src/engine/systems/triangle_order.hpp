@@ -3,6 +3,7 @@
 #include "../engine_types.hpp"
 
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace dbc
@@ -18,6 +19,23 @@ namespace dbc
             Triangles.clear();
             Order.clear();
         }
+    };
+
+    // Reusable buffers across frames so OrderWorldTriangles / OrderOverlayTriangles do zero steady-state allocations.
+    struct TriangleOrderScratch
+    {
+        struct OrderKey
+        {
+            uint64_t Key = 0;
+            uint32_t Index = 0;
+            uint32_t State = 0;
+        };
+
+        std::vector<OrderKey> Keys;
+        std::vector<uint32_t> GroupOf;
+        std::unordered_map<uint32_t, uint32_t> Groups;
+        std::vector<uint32_t> Offsets;
+        std::vector<OrderKey> Grouped;
     };
 
     // Hash of everything in a surface style that splits batches; a mesh computes it once for all its triangles.
@@ -36,8 +54,10 @@ namespace dbc
     // triangles go back to front. Opaque triangles go front to back, except that each run of order-independent
     // triangles is grouped by StateHash, in order of first appearance, so it batches into few draw calls; the
     // triangles that depend on order keep their place between the runs.
+    void OrderWorldTriangles(OrderedTriangles& List, TriangleOrderScratch& Scratch);
     void OrderWorldTriangles(OrderedTriangles& List);
 
     // Screen overlay triangles: back to front.
+    void OrderOverlayTriangles(OrderedTriangles& List, TriangleOrderScratch& Scratch);
     void OrderOverlayTriangles(OrderedTriangles& List);
 } // namespace dbc

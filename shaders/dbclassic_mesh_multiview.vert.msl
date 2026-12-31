@@ -1,0 +1,128 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct type_TextureStageUniforms
+{
+    int4 stages[8];
+};
+
+struct type_StereoVertexUniforms
+{
+    float4x4 ViewProj[2];
+};
+
+struct type_StereoModelUniforms
+{
+    float4x4 ModelView[2];
+};
+
+struct EyeFragmentUniforms
+{
+    float4 dir_light_direction;
+    float4 dir_light_color;
+    float4 ambient_color;
+    float4 fog_color_dist;
+    float4 flags;
+    int4 light_counts;
+    float4 point_lights[24];
+    float4 spot_lights[18];
+};
+
+struct type_StereoFragmentUniforms
+{
+    EyeFragmentUniforms Eyes[2];
+};
+
+struct type_StereoMaterialUniforms
+{
+    float4 view_to_world[6];
+    float4 material_params;
+    float4 layer_heights;
+    float4 layer_slope;
+};
+
+struct VSMesh_out
+{
+    float3 out_var_TEXCOORD0 [[user(locn0)]];
+    float3 out_var_TEXCOORD1 [[user(locn1)]];
+    float2 out_var_TEXCOORD2 [[user(locn2)]];
+    float4 out_var_TEXCOORD3 [[user(locn3)]];
+    float4 out_var_TEXCOORD4 [[user(locn4)]];
+    float4 out_var_TEXCOORD5 [[user(locn5)]];
+    float4 out_var_TEXCOORD6 [[user(locn6)]];
+    float2 out_var_TEXCOORD7 [[user(locn7)]];
+    float2 out_var_TEXCOORD8 [[user(locn8)]];
+    float2 out_var_TEXCOORD9 [[user(locn9)]];
+    float2 out_var_TEXCOORD10 [[user(locn10)]];
+    float2 out_var_TEXCOORD11 [[user(locn11)]];
+    float2 out_var_TEXCOORD12 [[user(locn12)]];
+    float2 out_var_TEXCOORD13 [[user(locn13)]];
+    float3 out_var_TEXCOORD14 [[user(locn14)]];
+    float4 gl_Position [[position]];
+};
+
+struct VSMesh_in
+{
+    float3 in_var_POSITION [[attribute(0)]];
+    float3 in_var_NORMAL [[attribute(1)]];
+    float4 in_var_COLOR [[attribute(2)]];
+    float2 in_var_TEXCOORD0 [[attribute(3)]];
+    float4 in_var_TEXCOORD1 [[attribute(4)]];
+    float4 in_var_TEXCOORD2 [[attribute(5)]];
+    float4 in_var_TEXCOORD3 [[attribute(6)]];
+    float4 in_var_TEXCOORD4 [[attribute(7)]];
+    float4 in_var_TEXCOORD5 [[attribute(8)]];
+    float4 in_var_TEXCOORD6 [[attribute(9)]];
+    float4 in_var_TEXCOORD7 [[attribute(10)]];
+    float4 in_var_TEXCOORD8 [[attribute(11)]];
+    float4 in_var_TEXCOORD9 [[attribute(12)]];
+    float4 in_var_TEXCOORD10 [[attribute(13)]];
+    float4 in_var_TEXCOORD11 [[attribute(14)]];
+};
+
+vertex VSMesh_out VSMesh(VSMesh_in in [[stage_in]], constant type_StereoVertexUniforms& StereoVertexUniforms [[buffer(0)]], constant type_StereoModelUniforms& StereoModelUniforms [[buffer(1)]], uint af_view_id [[amplification_id]])
+{
+    VSMesh_out out = {};
+    const uint gl_ViewIndex = af_view_id;
+    float4 _147 = StereoModelUniforms.ModelView[gl_ViewIndex] * float4(float4(in.in_var_POSITION, 1.0) * float3x4(in.in_var_TEXCOORD1, in.in_var_TEXCOORD2, in.in_var_TEXCOORD3), 1.0);
+    float3 _162 = (in.in_var_NORMAL * float3x3(in.in_var_TEXCOORD4.xyz, in.in_var_TEXCOORD5.xyz, in.in_var_TEXCOORD6.xyz)) * float3x3(float4(StereoModelUniforms.ModelView[gl_ViewIndex][0][0], StereoModelUniforms.ModelView[gl_ViewIndex][1][0], StereoModelUniforms.ModelView[gl_ViewIndex][2][0], StereoModelUniforms.ModelView[gl_ViewIndex][3][0]).xyz, float4(StereoModelUniforms.ModelView[gl_ViewIndex][0][1], StereoModelUniforms.ModelView[gl_ViewIndex][1][1], StereoModelUniforms.ModelView[gl_ViewIndex][2][1], StereoModelUniforms.ModelView[gl_ViewIndex][3][1]).xyz, float4(StereoModelUniforms.ModelView[gl_ViewIndex][0][2], StereoModelUniforms.ModelView[gl_ViewIndex][1][2], StereoModelUniforms.ModelView[gl_ViewIndex][2][2], StereoModelUniforms.ModelView[gl_ViewIndex][3][2]).xyz);
+    float3 _175;
+    if (in.in_var_TEXCOORD6.w > 0.5)
+    {
+        float3 _174;
+        if (dot(_162, _162) > 9.9999999600419720025001879548654e-13)
+        {
+            _174 = fast::normalize(_162);
+        }
+        else
+        {
+            _174 = float3(0.0, 0.0, 1.0);
+        }
+        _175 = _174;
+    }
+    else
+    {
+        _175 = _162;
+    }
+    float2 _185 = (in.in_var_TEXCOORD0 * in.in_var_TEXCOORD8.xy) + in.in_var_TEXCOORD8.zw;
+    out.gl_Position = StereoVertexUniforms.ViewProj[gl_ViewIndex] * _147;
+    out.out_var_TEXCOORD0 = _147.xyz;
+    out.out_var_TEXCOORD1 = _175 * (in.in_var_TEXCOORD4.w * in.in_var_TEXCOORD5.w);
+    out.out_var_TEXCOORD2 = _185;
+    out.out_var_TEXCOORD3 = in.in_var_COLOR * in.in_var_TEXCOORD7;
+    out.out_var_TEXCOORD4 = in.in_var_TEXCOORD9;
+    out.out_var_TEXCOORD5 = in.in_var_TEXCOORD10;
+    out.out_var_TEXCOORD6 = in.in_var_TEXCOORD11;
+    out.out_var_TEXCOORD7 = _185;
+    out.out_var_TEXCOORD8 = _185;
+    out.out_var_TEXCOORD9 = _185;
+    out.out_var_TEXCOORD10 = _185;
+    out.out_var_TEXCOORD11 = _185;
+    out.out_var_TEXCOORD12 = _185;
+    out.out_var_TEXCOORD13 = _185;
+    out.out_var_TEXCOORD14 = float3(0.0);
+    return out;
+}
+

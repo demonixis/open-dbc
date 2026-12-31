@@ -6,6 +6,7 @@
 #include "engine/systems/engine_kernel.hpp"
 #include "engine/systems/gpu_command_buffer.hpp"
 #include "engine/systems/graphics_device_system.hpp"
+#include "engine/systems/image_store.hpp"
 #include "engine/systems/model_import.hpp"
 #include "engine/systems/object_manager.hpp"
 #include "engine/systems/renderer_system.hpp"
@@ -569,4 +570,202 @@ TEST_CASE("Shared model limb maps preserve Classic and Pro hierarchy numbering")
         CHECK(Classic.LimbNodes[Index + Offset] == Pro.LimbNodes[Index]);
     for (std::size_t Index = 0; Index < Classic.LimbNodes.size(); ++Index)
         CHECK(Classic.LimbIndexByNode.at(Classic.LimbNodes[Index]) == static_cast<int>(Index));
+}
+
+TEST_CASE("Lazy pipeline cache deduplicates keys and EnsureStencilPipelines preserves resources")
+{
+    dbc::EngineKernel Kernel;
+    REQUIRE(Kernel.Initialize("lazy-pipelines", 80, 60));
+    REQUIRE(Kernel.Core().EnsureInitialized());
+    CHECK(Kernel.Gpu().Renderer() == nullptr);
+    const auto& Caps = Kernel.Gpu().Capabilities();
+    CHECK((Caps.IsMetalDriver || Caps.IsVulkanDriver));
+
+    const std::size_t StartupCount = Kernel.Gpu().CachedPipelineCount();
+    CHECK(StartupCount >= 4);
+    CHECK(StartupCount <= 16);
+
+    dbc::PipelineKey Key{};
+    Key.Shader = dbc::PipelineShader::TriSimpleOpaque;
+    Key.Wireframe = true;
+    SDL_GPUGraphicsPipeline* First = Kernel.Gpu().GetPipeline(Key);
+    REQUIRE(First != nullptr);
+    CHECK(Kernel.Gpu().GetPipeline(Key) == First);
+    CHECK(Kernel.Gpu().CachedPipelineCount() == StartupCount + 1);
+
+    SDL_GPUGraphicsPipeline* const SavedMain = Kernel.Gpu().GpuPipeline();
+    SDL_GPUTexture* const SavedWhite = Kernel.Gpu().WhiteGpuTexture();
+    const std::size_t BeforeStencil = Kernel.Gpu().CachedPipelineCount();
+    if (Kernel.Gpu().SupportsStencil())
+    {
+        REQUIRE(Kernel.Gpu().EnsureStencilPipelines());
+        CHECK(Kernel.Gpu().GpuPipeline() == SavedMain);
+        CHECK(Kernel.Gpu().WhiteGpuTexture() == SavedWhite);
+        CHECK(Kernel.Gpu().CachedPipelineCount() <= BeforeStencil + 5);
+    }
+}
+
+TEST_CASE("Transient depth target is default and storable fallback is allocated on demand")
+{
+    dbc::EngineKernel Kernel;
+    REQUIRE(Kernel.Initialize("transient-depth", 80, 60));
+    REQUIRE(Kernel.Core().EnsureInitialized());
+
+    REQUIRE(Kernel.Gpu().EnsureGpuDepthTarget(160, 120, 0, false));
+    SDL_GPUTexture* TransientDepth = Kernel.Gpu().GpuDepthTextureForPass(0, false);
+    REQUIRE(TransientDepth != nullptr);
+
+    if (Kernel.Gpu().Capabilities().TransientTextures)
+    {
+        CHECK(Kernel.Gpu().IsTransientDepthTexture(0));
+        CHECK(SDL_GetGPUTextureTransientBackingCount(TransientDepth) >= 1u);
+        REQUIRE(Kernel.Gpu().EnsureGpuDepthTarget(160, 120, 0, true));
+        SDL_GPUTexture* StorableDepth = Kernel.Gpu().GpuDepthTextureForPass(0, true);
+        REQUIRE(StorableDepth != nullptr);
+        CHECK(StorableDepth != TransientDepth);
+        CHECK(SDL_GetGPUTextureTransientBackingCount(StorableDepth) == 0u);
+        CHECK(Kernel.Gpu().ResolveDepthTargetForPass(TransientDepth, 160, 120, true) == StorableDepth);
+        CHECK(Kernel.Gpu().ResolveDepthTargetForPass(TransientDepth, 160, 120, false) == TransientDepth);
+    }
+}
+
+TEST_CASE("Opaque no-discard shader preserves 1-bit alpha cutout and PaintImage transparency")
+{
+    dbc::EngineKernel Kernel;
+    REQUIRE(Kernel.Initialize("opaque-cutout-parity", 64, 64));
+    Kernel.ConfigureRuntimeCompatibility(dbc::RuntimeCompatibilityPolicy::Professional());
+    REQUIRE(Kernel.Core().EnsureInitialized());
+    REQUIRE(Kernel.Core().SetWindowSize(64, 64));
+    Kernel.Camera().SetAutoCamOff();
+    REQUIRE(Kernel.Camera().PositionCamera(0.0f, 0.0f, -3.0f));
+    REQUIRE(Kernel.Camera().PointCamera(0.0f, 0.0f, 0.0f));
+    REQUIRE(Kernel.Camera().SetBackdropColor(0xFF0000));
+
+    auto MakeSolidSurface = [](Uint8 R, Uint8 G, Uint8 B, Uint8 A)
+    {
+        SDL_Surface* Surface = SDL_CreateSurface(16, 16, SDL_PIXELFORMAT_RGBA32);
+        REQUIRE(Surface != nullptr);
+        for (int Y = 0; Y < 16; ++Y)
+        {
+            auto* Row = static_cast<Uint8*>(Surface->pixels) + static_cast<std::size_t>(Y) * Surface->pitch;
+            for (int X = 0; X < 16; ++X)
+            {
+                Row[X * 4 + 0] = R;
+                Row[X * 4 + 1] = G;
+                Row[X * 4 + 2] = B;
+                Row[X * 4 + 3] = A;
+            }
+        }
+        return Surface;
+    };
+
+    SDL_Surface* OpaqueSurface = MakeSolidSurface(0, 255, 0, 255);
+    REQUIRE(Kernel.ImageStoreRef().StoreImageFromSurface(1, OpaqueSurface));
+    SDL_DestroySurface(OpaqueSurface);
+
+    SDL_Surface* CutoutSurface = MakeSolidSurface(0, 255, 0, 255);
+    for (int Y = 4; Y < 12; ++Y)
+    {
+        auto* Row = static_cast<Uint8*>(CutoutSurface->pixels) + static_cast<std::size_t>(Y) * CutoutSurface->pitch;
+        for (int X = 4; X < 12; ++X)
+            Row[X * 4 + 3] = 0;
+    }
+    REQUIRE(Kernel.ImageStoreRef().StoreImageFromSurface(2, CutoutSurface));
+    SDL_DestroySurface(CutoutSurface);
+
+    REQUIRE(Kernel.Objects().MakeObjectPlain(1, 2.5f, 2.5f));
+    REQUIRE(Kernel.Objects().SetObjectLight(1, 0));
+    Kernel.Objects().TextureObject(1, 1);
+
+    const auto SampleCenter = [&]()
+    {
+        Kernel.Renderer().RenderScene();
+        SDL_Surface* Frame = Kernel.Renderer().ReadLastHeadlessFrame();
+        REQUIRE(Frame != nullptr);
+        Uint8 R = 0, G = 0, B = 0, A = 0;
+        REQUIRE(SDL_ReadSurfacePixel(Frame, Frame->w / 2, Frame->h / 2, &R, &G, &B, &A));
+        SDL_DestroySurface(Frame);
+        return std::array<Uint8, 4>{R, G, B, A};
+    };
+
+    // Fully opaque image covers the red backdrop with green.
+    const auto OpaquePixel = SampleCenter();
+    CHECK(OpaquePixel[0] < 20);
+    CHECK(OpaquePixel[1] > 200);
+
+    // 1-bit alpha cutout discards the center hole so the red backdrop shows through.
+    Kernel.Objects().TextureObject(1, 2);
+    const auto CutoutPixel = SampleCenter();
+    CHECK(CutoutPixel[0] > 200);
+    CHECK(CutoutPixel[1] < 20);
+
+    // Painting alpha=0 onto image 1 refreshes HasAlpha so it no longer uses the no-discard shader.
+    Kernel.Objects().TextureObject(1, 1);
+    SDL_Surface* HoleSurface = MakeSolidSurface(0, 0, 0, 0);
+    REQUIRE(Kernel.ImageStoreRef().PaintImage(1, HoleSurface, SDL_Rect{4, 4, 8, 8}));
+    SDL_DestroySurface(HoleSurface);
+    Kernel.Renderer().InvalidateTriCache();
+    const auto PaintedPixel = SampleCenter();
+    CHECK(PaintedPixel[0] > 200);
+    CHECK(PaintedPixel[1] < 20);
+}
+
+TEST_CASE("Single-command-buffer final gamma transform and dynamic upload ring retire cleanly")
+{
+    dbc::EngineKernel Kernel;
+    REQUIRE(Kernel.Initialize("gamma-and-timing", 64, 64));
+    REQUIRE(Kernel.Core().EnsureInitialized());
+    REQUIRE(Kernel.Core().SetWindowSize(64, 64));
+    Kernel.Camera().SetAutoCamOff();
+    REQUIRE(Kernel.Camera().PositionCamera(0.0f, 0.0f, -4.0f));
+    REQUIRE(Kernel.Camera().SetBackdropColor(0x808080));
+    Kernel.Renderer().SetGamma(128, 255, 64);
+
+    Kernel.Objects().MakeObjectCube(1, 1.0f);
+    Kernel.Objects().PositionObject(1, 0.0f, 0.0f, 0.0f);
+
+    for (int Frame = 0; Frame < 6; ++Frame)
+    {
+        Kernel.Objects().RotateObject(1, 0.0f, static_cast<float>(Frame * 15), 0.0f);
+        Kernel.Renderer().RenderScene();
+    }
+
+    CHECK(Kernel.Gpu().Renderer() == nullptr);
+    const dbc::RendererFrameStats Stats = Kernel.Renderer().LastFrameStats();
+    CHECK(Stats.PipelineBinds >= 1);
+    CHECK(Stats.RenderPasses >= 1);
+    if (Kernel.Gpu().Capabilities().PersistentMappedBuffers)
+        CHECK(Stats.CopyPasses == 0);
+
+    // Wait for all in-flight timed frames to finish and drain their GPU timings.
+    Kernel.Gpu().WaitForInFlightFrames(1);
+    REQUIRE(SDL_WaitForGPUIdle(Kernel.Gpu().GpuDevice()));
+    while (const auto GpuMs = Kernel.Gpu().PollFrameGpuTimeMs())
+        Kernel.Renderer().RecordGpuTiming(*GpuMs, Kernel.Gpu().LastPassTimings());
+    if (Kernel.Gpu().Capabilities().CommandBufferTiming)
+    {
+        CHECK(Kernel.Renderer().GpuTimingSamples() > 0);
+        CHECK(Kernel.Renderer().MeanGpuMilliseconds() > 0.0);
+    }
+
+    SDL_Surface* Surface = Kernel.Renderer().ReadLastHeadlessFrame();
+    REQUIRE(Surface != nullptr);
+    Uint8 R = 0, G = 0, B = 0, A = 0;
+    REQUIRE(SDL_ReadSurfacePixel(Surface, 2, 2, &R, &G, &B, &A));
+    CHECK(R == doctest::Approx(64).epsilon(0.05));
+    CHECK(G == doctest::Approx(128).epsilon(0.05));
+    CHECK(B == doctest::Approx(32).epsilon(0.05));
+    SDL_DestroySurface(Surface);
+}
+
+TEST_CASE("RenderView stereo eye positions participate in equality and normalized frustum culling")
+{
+    const glm::mat4 Identity(1.0f);
+    const glm::mat4 Projection = glm::perspectiveLH_ZO(glm::radians(60.0f), 4.0f / 3.0f, 0.5f, 100.0f);
+    dbc::RenderView Mono{Identity, Projection, Projection, SDL_FRect{0, 0, 80, 60}, 80, 60, 80, 60};
+    dbc::RenderView Stereo = Mono;
+    Stereo.StereoEyePositions = std::array<glm::vec3, 2>{glm::vec3(-0.032f, 0.0f, 0.0f), glm::vec3(0.032f, 0.0f, 0.0f)};
+    CHECK_FALSE(Mono == Stereo);
+    CHECK(Stereo.ContainsSphere(glm::vec3(0.0f, 0.0f, 5.0f), 0.5f));
+    CHECK_FALSE(Stereo.ContainsSphere(glm::vec3(0.0f, 0.0f, 200.0f), 0.5f));
 }

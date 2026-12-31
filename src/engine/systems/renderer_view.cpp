@@ -98,7 +98,41 @@ namespace dbc
         return Vec3{X, Y, Z};
     }
 
-    [[nodiscard]] GpuFragmentUniforms BuildFragmentUniforms(EngineKernel& K)
+    namespace
+    {
+        [[nodiscard]] float SrgbChannelToLinear(float Channel)
+        {
+            return std::pow(std::max(Channel, 0.0f), 2.2f);
+        }
+
+        void WriteColor(float Out[3], const SDL_FColor& Color, bool PreLinearize)
+        {
+            Out[0] = PreLinearize ? SrgbChannelToLinear(Color.r) : Color.r;
+            Out[1] = PreLinearize ? SrgbChannelToLinear(Color.g) : Color.g;
+            Out[2] = PreLinearize ? SrgbChannelToLinear(Color.b) : Color.b;
+        }
+
+        void WriteDirection(float Out[3], const Vec3& Dir, bool Normalize)
+        {
+            if (Normalize)
+            {
+                const float LenSq = Dir.X * Dir.X + Dir.Y * Dir.Y + Dir.Z * Dir.Z;
+                if (LenSq > 1e-16f)
+                {
+                    const float InvLen = 1.0f / std::sqrt(LenSq);
+                    Out[0] = Dir.X * InvLen;
+                    Out[1] = Dir.Y * InvLen;
+                    Out[2] = Dir.Z * InvLen;
+                    return;
+                }
+            }
+            Out[0] = Dir.X;
+            Out[1] = Dir.Y;
+            Out[2] = Dir.Z;
+        }
+    } // namespace
+
+    [[nodiscard]] GpuFragmentUniforms BuildFragmentUniforms(EngineKernel& K, bool PreLinearize)
     {
         GpuFragmentUniforms Ubo{};
 
@@ -111,18 +145,14 @@ namespace dbc
             const int AmbCol = K.Lights().AmbientColor();
             const float AmbLvl = K.Lights().AmbientLight();
             const SDL_FColor Ac = UnpackColor(AmbCol);
-            Ubo.AmbientColor[0] = Ac.r;
-            Ubo.AmbientColor[1] = Ac.g;
-            Ubo.AmbientColor[2] = Ac.b;
+            WriteColor(Ubo.AmbientColor, Ac, PreLinearize);
             Ubo.AmbientColor[3] = std::clamp(AmbLvl, 0.0f, 1.0f);
         }
 
         if (K.Draw().FogOn())
         {
             const SDL_FColor Fc = UnpackColor(K.Draw().FogColor());
-            Ubo.FogColorDist[0] = Fc.r;
-            Ubo.FogColorDist[1] = Fc.g;
-            Ubo.FogColorDist[2] = Fc.b;
+            WriteColor(Ubo.FogColorDist, Fc, PreLinearize);
             Ubo.FogColorDist[3] = K.Draw().FogDistance();
             Ubo.DirLightDirection[3] = K.Draw().FogStartDistance();
         }
@@ -140,14 +170,10 @@ namespace dbc
                 if (Light.Type == 3 && !HasDir)
                 {
                     const Vec3 Vd = dbc::WorldToViewDirection(K, Light.DirX, Light.DirY, Light.DirZ);
-                    Ubo.DirLightDirection[0] = Vd.X;
-                    Ubo.DirLightDirection[1] = Vd.Y;
-                    Ubo.DirLightDirection[2] = Vd.Z;
+                    WriteDirection(Ubo.DirLightDirection, Vd, PreLinearize);
                     Ubo.DirLightDirection[3] = K.Draw().FogStartDistance();
                     const SDL_FColor Lc = UnpackColor(Light.Color);
-                    Ubo.DirLightColor[0] = Lc.r;
-                    Ubo.DirLightColor[1] = Lc.g;
-                    Ubo.DirLightColor[2] = Lc.b;
+                    WriteColor(Ubo.DirLightColor, Lc, PreLinearize);
                     Ubo.DirLightColor[3] = 1.0f;
                     HasDir = true;
                 }
@@ -160,9 +186,7 @@ namespace dbc
                     Ubo.PointLights[Base][1] = Vp.Y;
                     Ubo.PointLights[Base][2] = Vp.Z;
                     Ubo.PointLights[Base][3] = Light.Range;
-                    Ubo.PointLights[Base + 1][0] = Lc.r;
-                    Ubo.PointLights[Base + 1][1] = Lc.g;
-                    Ubo.PointLights[Base + 1][2] = Lc.b;
+                    WriteColor(Ubo.PointLights[Base + 1], Lc, PreLinearize);
                     Ubo.PointLights[Base + 1][3] = 1.0f;
                     ++NumPoint;
                 }
@@ -178,13 +202,9 @@ namespace dbc
                     Ubo.SpotLights[Base][1] = Vp.Y;
                     Ubo.SpotLights[Base][2] = Vp.Z;
                     Ubo.SpotLights[Base][3] = Light.Range;
-                    Ubo.SpotLights[Base + 1][0] = Vd.X;
-                    Ubo.SpotLights[Base + 1][1] = Vd.Y;
-                    Ubo.SpotLights[Base + 1][2] = Vd.Z;
+                    WriteDirection(Ubo.SpotLights[Base + 1], Vd, PreLinearize);
                     Ubo.SpotLights[Base + 1][3] = CosInner;
-                    Ubo.SpotLights[Base + 2][0] = Lc.r;
-                    Ubo.SpotLights[Base + 2][1] = Lc.g;
-                    Ubo.SpotLights[Base + 2][2] = Lc.b;
+                    WriteColor(Ubo.SpotLights[Base + 2], Lc, PreLinearize);
                     Ubo.SpotLights[Base + 2][3] = CosOuter;
                     ++NumSpot;
                 }
@@ -286,7 +306,7 @@ namespace dbc
                                    bool Additive, const SurfaceStyle& Style, int AlphaPhase, bool VeryEarly,
                                    float DepthBias, int MatrixGhostMode, int RenderPriority, bool DepthWrite,
                                    bool DepthTest, const std::array<SDL_GPUTexture*, 7>& AuxiliaryGpuTextures,
-                                   SDL_GPUTexture* CubeGpuTexture, std::optional<uint32_t> StyleHash)
+                                   SDL_GPUTexture* CubeGpuTexture, std::optional<uint32_t> StyleHash, bool OpaqueAlpha)
     {
         std::optional<RenderView> CameraView;
         const RenderView* View = &ActiveOrCameraView(K, CameraView);
@@ -331,6 +351,8 @@ namespace dbc
             Tri.DepthWrite = DepthWrite && !Additive;
             Tri.RenderPriority = RenderPriority;
             Tri.Is2d = false;
+            Tri.OpaqueAlpha = OpaqueAlpha && !Tri.Transparent && !Tri.AlphaDepthWrite && !Tri.Additive &&
+                              MatrixGhostMode < 0 && A.Color.a >= 0.999f && B.Color.a >= 0.999f && C.Color.a >= 0.999f;
             Tri.Style = Style;
             Tri.Pos[0][0] = A.X;
             Tri.Pos[0][1] = A.Y;

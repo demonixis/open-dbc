@@ -1,0 +1,27 @@
+diff --git a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c
+--- a/src/gpu/vulkan/SDL_gpu_vulkan.c
++++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
+@@ -14917,11 +14917,11 @@
+     // Finally, try to acquire!
+     while (true) {
+         acquireResult = renderer->vkAcquireNextImageKHR(
+             renderer->logicalDevice,
+             windowData->swapchain,
+-            SDL_MAX_UINT64,
++            block ? SDL_MAX_UINT64 : 0,
+             windowData->imageAvailableSemaphore[windowData->frameCounter],
+             VK_NULL_HANDLE,
+             &swapchainImageIndex);
+ 
+         if (acquireResult == VK_SUCCESS || acquireResult == VK_SUBOPTIMAL_KHR) {
+@@ -14937,6 +14937,10 @@
+             break;  // we got the next image!
+         }
+ 
++        if (!block && (acquireResult == VK_NOT_READY || acquireResult == VK_TIMEOUT)) {
++            return true;
++        }
++
+         // Surface lost — flag for surface + swapchain recreation on next call
+         if (acquireResult == VK_ERROR_SURFACE_LOST_KHR) {
+             windowData->needsSurfaceRecreate = true;

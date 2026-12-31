@@ -81,7 +81,8 @@ namespace dbc
                            const std::array<SDL_GPUTexture*, 7>& AuxiliaryTextures = {},
                            SDL_GPUTexture* CubeTexture = nullptr,
                            const std::array<std::array<SDL_FPoint, 3>, 7>* AuxiliaryUvs = nullptr,
-                           const float (*CubeDirections)[3] = nullptr);
+                           const float (*CubeDirections)[3] = nullptr, bool OpaqueAlpha = false,
+                           uint32_t StyleHash = 0);
     void AppendGpuQuad(EngineKernel& K, std::vector<GpuVertex>& Vertices, std::vector<GpuBatch>& Batches,
                        SDL_GPUTexture* Texture, float X, float Y, float W, float H, SDL_FColor Color, float Z = 0.0f,
                        bool Transparent = false, bool Is2d = true, SurfaceStyle Style = {});
@@ -105,7 +106,7 @@ namespace dbc
     void AppendVirtualPad(EngineKernel& K, std::vector<GpuVertex>& Vertices, std::vector<GpuBatch>& Batches);
 
     // GPU mesh draws: renderer_gpu_meshes.cpp.
-    void GroupGpuMeshDraws(std::vector<GpuMeshDraw>& Draws);
+    void GroupGpuMeshDraws(std::vector<GpuMeshDraw>& Draws, std::vector<GpuMeshInstance>& OutInstances);
 
     // View transforms, clipping and fragment uniforms: renderer_view.cpp.
     // The view being built or, outside a frame, the camera's, which Storage then holds.
@@ -149,7 +150,7 @@ namespace dbc
 
     [[nodiscard]] Vec3 WorldToViewPoint(EngineKernel& K, float Wx, float Wy, float Wz);
     [[nodiscard]] Vec3 WorldToViewDirection(EngineKernel& K, float Dx, float Dy, float Dz);
-    [[nodiscard]] GpuFragmentUniforms BuildFragmentUniforms(EngineKernel& K);
+    [[nodiscard]] GpuFragmentUniforms BuildFragmentUniforms(EngineKernel& K, bool PreLinearize = true);
     [[nodiscard]] bool ProjectPoint(EngineKernel& K, float Wx, float Wy, float Wz, SDL_FPoint& OutPos, float& OutDepth);
     [[nodiscard]] bool ProjectPointLocked(EngineKernel& K, float Wx, float Wy, float Wz, SDL_FPoint& OutPos,
                                           float& OutDepth);
@@ -160,5 +161,5 @@ namespace dbc
                                    int RenderPriority = 0, bool DepthWrite = true, bool DepthTest = true,
                                    const std::array<SDL_GPUTexture*, 7>& AuxiliaryGpuTextures = {},
                                    SDL_GPUTexture* CubeGpuTexture = nullptr,
-                                   std::optional<uint32_t> StyleHash = std::nullopt);
+                                   std::optional<uint32_t> StyleHash = std::nullopt, bool OpaqueAlpha = false);
 } // namespace dbc

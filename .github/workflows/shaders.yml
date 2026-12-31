@@ -5,6 +5,7 @@ on:
     branches: [main, 'ci/**']
     paths: &shader-sources
       - 'shaders/**'
+      - 'tools/studio/shaders/**'
       - 'tools/shaderc/**'
       - 'cmake/verify_shaders.cmake'
       - 'CMakeLists.txt'

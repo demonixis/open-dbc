@@ -69,7 +69,7 @@ namespace dbc
                            bool AlphaDepthWrite, int MatrixGhostMode, bool DepthWrite, bool DepthTest,
                            const std::array<SDL_GPUTexture*, 7>& AuxiliaryTextures, SDL_GPUTexture* CubeTexture,
                            const std::array<std::array<SDL_FPoint, 3>, 7>* AuxiliaryUvs,
-                           const float (*CubeDirections)[3])
+                           const float (*CubeDirections)[3], bool OpaqueAlpha, uint32_t StyleHash)
     {
         if (Is2d)
             DepthWrite = false;
@@ -133,20 +133,26 @@ namespace dbc
             Vertices.push_back(Out);
         }
 
+        const bool BatchOpaque = OpaqueAlpha && !Transparent && !AlphaDepthWrite && !Additive && MatrixGhostMode < 0 &&
+                                 Style.AlphaTestThreshold <= 0.0f && Style.AlphaOverride < 0.0f;
+
         if (!Batches.empty() && !Batches.back().StaticVertices && !Batches.back().MeshDraw &&
-            Batches.back().Texture == DrawTexture && Batches.back().AuxiliaryTextures == AuxiliaryTextures &&
-            Batches.back().CubeTexture == CubeTexture && Batches.back().Transparent == Transparent &&
+            Batches.back().Texture == DrawTexture && (StyleHash == 0 || Batches.back().StyleHash == StyleHash) &&
+            Batches.back().OpaqueAlpha == BatchOpaque && Batches.back().Transparent == Transparent &&
             Batches.back().AlphaDepthWrite == AlphaDepthWrite && Batches.back().Additive == Additive &&
-            Batches.back().Is2d == Is2d && Batches.back().Style == Style && Batches.back().Sprite == Sprite &&
+            Batches.back().Is2d == Is2d && Batches.back().Sprite == Sprite &&
             Batches.back().MatrixGhostMode == MatrixGhostMode && Batches.back().DepthTest == DepthTest &&
-            Batches.back().DepthWrite == DepthWrite && Batches.back().FirstVertex + Batches.back().VertexCount == First)
+            Batches.back().DepthWrite == DepthWrite && Batches.back().AuxiliaryTextures == AuxiliaryTextures &&
+            Batches.back().CubeTexture == CubeTexture && Batches.back().Style == Style &&
+            Batches.back().FirstVertex + Batches.back().VertexCount == First)
         {
             Batches.back().VertexCount += 3;
         }
         else
         {
+            const uint32_t Hash = StyleHash != 0 ? StyleHash : SurfaceStyleHash(Style);
             Batches.push_back(GpuBatch{DrawTexture, First, 3, Transparent, AlphaDepthWrite, Additive, Is2d, Sprite,
-                                       MatrixGhostMode, DepthTest, DepthWrite, Style});
+                                       MatrixGhostMode, DepthTest, DepthWrite, BatchOpaque, Hash, Style});
             Batches.back().AuxiliaryTextures = AuxiliaryTextures;
             Batches.back().CubeTexture = CubeTexture;
         }

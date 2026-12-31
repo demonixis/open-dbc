@@ -11,7 +11,9 @@ endif()
 file(REMOVE_RECURSE "${OPENDBC_SHADER_VERIFY_DIR}")
 file(MAKE_DIRECTORY "${OPENDBC_SHADER_VERIFY_DIR}")
 # Engine shaders, then the Studio's Scene view shaders, which the runner never loads.
-foreach(OPENDBC_SHADER IN ITEMS shaders/dbclassic_tri shaders/shadow_volume shaders/vr_transfer
+foreach(OPENDBC_SHADER IN ITEMS shaders/dbclassic_tri shaders/dbclassic_tri_multiview
+                                shaders/shadow_volume shaders/shadow_volume_multiview
+                                shaders/vr_transfer shaders/vr_transfer_array shaders/vr_spacewarp
                                 tools/studio/shaders/scene_mesh tools/studio/shaders/scene_line)
     get_filename_component(OPENDBC_SHADER_NAME "${OPENDBC_SHADER}" NAME)
     get_filename_component(OPENDBC_SHADER_DIR "${OPENDBC_SHADER}" DIRECTORY)
@@ -19,19 +21,46 @@ foreach(OPENDBC_SHADER IN ITEMS shaders/dbclassic_tri shaders/shadow_volume shad
     foreach(OPENDBC_OUTPUT_NAME IN ITEMS vert.spv frag.spv vert.msl frag.msl)
         list(APPEND OPENDBC_OUTPUTS "${OPENDBC_SHADER_NAME}.${OPENDBC_OUTPUT_NAME}")
     endforeach()
-    # Further vertex entry points, each with the stem of its own canonical files.
+    # Further vertex and fragment entry points, each with the stem of its own canonical files.
     set(OPENDBC_EXTRA_VERTEX_STAGES)
+    set(OPENDBC_EXTRA_FRAGMENT_STAGES)
+    set(OPENDBC_SHADER_FLAGS)
     if(OPENDBC_SHADER STREQUAL "shaders/dbclassic_tri")
-        set(OPENDBC_EXTRA_VERTEX_STAGES VSMesh dbclassic_mesh)
+        set(OPENDBC_EXTRA_VERTEX_STAGES VSMesh dbclassic_mesh VSMeshSimple dbclassic_mesh_simple)
+        set(OPENDBC_EXTRA_FRAGMENT_STAGES
+            PSMainOpaque dbclassic_tri_opaque
+            PSMainSimple dbclassic_tri_simple
+            PSMainSimpleOpaque dbclassic_tri_simple_opaque)
+    elseif(OPENDBC_SHADER STREQUAL "shaders/dbclassic_tri_multiview")
+        set(OPENDBC_SHADER_FLAGS --multiview)
+        set(OPENDBC_EXTRA_VERTEX_STAGES
+            VSMesh dbclassic_mesh_multiview
+            VSMeshSimple dbclassic_mesh_simple_multiview)
+        set(OPENDBC_EXTRA_FRAGMENT_STAGES
+            PSMainOpaque dbclassic_tri_opaque_multiview
+            PSMainSimple dbclassic_tri_simple_multiview
+            PSMainSimpleOpaque dbclassic_tri_simple_opaque_multiview)
+    elseif(OPENDBC_SHADER STREQUAL "shaders/shadow_volume_multiview")
+        set(OPENDBC_SHADER_FLAGS --multiview)
+    elseif(OPENDBC_SHADER STREQUAL "shaders/vr_spacewarp")
+        set(OPENDBC_SHADER_FLAGS --multiview)
+        set(OPENDBC_EXTRA_VERTEX_STAGES
+            VSMesh vr_spacewarp_mesh
+            VSSky vr_spacewarp_sky)
     endif()
     set(OPENDBC_EXTRA_ARGUMENTS)
     while(OPENDBC_EXTRA_VERTEX_STAGES)
         list(POP_FRONT OPENDBC_EXTRA_VERTEX_STAGES OPENDBC_ENTRY OPENDBC_STEM)
-        list(APPEND OPENDBC_EXTRA_ARGUMENTS "${OPENDBC_ENTRY}" "${OPENDBC_SHADER_VERIFY_DIR}/${OPENDBC_STEM}")
+        list(APPEND OPENDBC_EXTRA_ARGUMENTS --vert "${OPENDBC_ENTRY}" "${OPENDBC_SHADER_VERIFY_DIR}/${OPENDBC_STEM}")
         list(APPEND OPENDBC_OUTPUTS "${OPENDBC_STEM}.vert.spv" "${OPENDBC_STEM}.vert.msl")
     endwhile()
+    while(OPENDBC_EXTRA_FRAGMENT_STAGES)
+        list(POP_FRONT OPENDBC_EXTRA_FRAGMENT_STAGES OPENDBC_ENTRY OPENDBC_STEM)
+        list(APPEND OPENDBC_EXTRA_ARGUMENTS --frag "${OPENDBC_ENTRY}" "${OPENDBC_SHADER_VERIFY_DIR}/${OPENDBC_STEM}")
+        list(APPEND OPENDBC_OUTPUTS "${OPENDBC_STEM}.frag.spv" "${OPENDBC_STEM}.frag.msl")
+    endwhile()
     execute_process(
-        COMMAND "${OPENDBC_SHADERC}" "${OPENDBC_SOURCE_ROOT}/${OPENDBC_SHADER}.hlsl"
+        COMMAND "${OPENDBC_SHADERC}" ${OPENDBC_SHADER_FLAGS} "${OPENDBC_SOURCE_ROOT}/${OPENDBC_SHADER}.hlsl"
                 "${OPENDBC_SHADER_VERIFY_DIR}/${OPENDBC_SHADER_NAME}" ${OPENDBC_EXTRA_ARGUMENTS}
         RESULT_VARIABLE OPENDBC_RESULT
         OUTPUT_VARIABLE OPENDBC_OUTPUT

@@ -10,6 +10,10 @@ add_library(dbc_engine STATIC
   systems/vr_system.cpp
   systems/vr_tracking.cpp
   systems/vr_presenter.cpp
+  systems/vr_multiview.cpp
+  systems/vr_foveation.cpp
+  systems/vr_spacewarp.cpp
+  systems/renderer_vr.cpp
   systems/file_io_system.cpp
   systems/camera_system.cpp
   systems/audio_system.cpp
