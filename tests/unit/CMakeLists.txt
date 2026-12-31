@@ -165,6 +165,28 @@ if(NOT ANDROID AND NOT IOS)
     target_include_directories(test_studio_run_plan PRIVATE ${CMAKE_SOURCE_DIR}/tools/studio/src)
     target_link_libraries(test_studio_run_plan PRIVATE doctest_with_main dbc_interpreter)
     doctest_discover_tests(test_studio_run_plan PROPERTIES LABELS "unit-studio")
+
+    add_executable(test_apple_sandbox test_apple_sandbox.cpp)
+    target_include_directories(test_apple_sandbox PRIVATE ${CMAKE_SOURCE_DIR}/tools/studio/src ${ENGINE_SRC_DIR})
+    target_link_libraries(test_apple_sandbox PRIVATE doctest_with_main dbc_interpreter)
+    doctest_discover_tests(test_apple_sandbox PROPERTIES LABELS "unit-studio;unit-cli")
+
+    add_executable(test_sandbox_guards
+        test_sandbox_guards.cpp
+        ${CMAKE_SOURCE_DIR}/src/engine/systems/dll_system.cpp
+        ${CMAKE_SOURCE_DIR}/tools/studio/src/core/i18n.cpp
+        ${CMAKE_SOURCE_DIR}/tools/studio/src/core/paths.cpp
+        ${CMAKE_SOURCE_DIR}/tools/studio/src/core/workspace.cpp
+        ${CMAKE_SOURCE_DIR}/tools/studio/src/toolchain/process_runner.cpp
+    )
+    target_include_directories(test_sandbox_guards PRIVATE ${CMAKE_SOURCE_DIR}/tools/studio/src ${ENGINE_SRC_DIR})
+    target_compile_definitions(test_sandbox_guards PRIVATE
+        OPENDBC_SANDBOXED=1
+        OPENDBC_MAC_APP_STORE=1
+        DBC_STUDIO_SANDBOXED=1
+    )
+    target_link_libraries(test_sandbox_guards PRIVATE doctest_with_main SDL3::SDL3)
+    doctest_discover_tests(test_sandbox_guards PROPERTIES LABELS "unit-studio")
 endif()
 
 # --- Test: engine math ---
@@ -440,7 +462,7 @@ endif()
 
 # The tests are OpenDBC code too.
 foreach(test_target IN ITEMS test_language_profile test_language_catalogue test_frontend test_vm test_studio_language
-        test_studio_run_plan test_studio_editor test_studio_scene test_studio_scene_render test_studio_scene_view
+        test_studio_run_plan test_apple_sandbox test_sandbox_guards test_studio_editor test_studio_scene test_studio_scene_render test_studio_scene_view
         test_studio_media
         test_engine_math test_collision_math test_bsp_world test_terrain_mesh test_triangle_order test_engine_builtins test_network test_dll test_input_haptics test_command_line test_classic_cd_compat
         test_program_image test_project_resolver test_debug_system
