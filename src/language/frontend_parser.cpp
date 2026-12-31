@@ -97,6 +97,27 @@ namespace dbc::language::detail
             std::size_t Saved_;
         };
 
+        class FunctionBodyScope
+        {
+          public:
+            explicit FunctionBodyScope(bool& InFunction) : InFunction_(InFunction), Saved_(InFunction)
+            {
+                InFunction_ = true;
+            }
+
+            ~FunctionBodyScope()
+            {
+                InFunction_ = Saved_;
+            }
+
+            FunctionBodyScope(const FunctionBodyScope&) = delete;
+            FunctionBodyScope& operator=(const FunctionBodyScope&) = delete;
+
+          private:
+            bool& InFunction_;
+            bool Saved_;
+        };
+
         class ExpressionReader
         {
           public:
@@ -1239,7 +1260,11 @@ namespace dbc::language::detail
                 const std::size_t As = FindTopLevelWord(Value.Tokens, "AS", 1);
                 if (As != Npos && Value.Tokens.front().Kind == TokenKind::Word)
                 {
-                    return ParseDeclaration(Value, StorageClass::Dim, 0);
+                    Statement Declaration = ParseDeclaration(Value, StorageClass::Dim, 0);
+                    // In DBPro, a bare typed scalar inside a FUNCTION declares a local variable.
+                    if (InFunction_ && Source_.Profile == LanguageProfile::DbPro && Declaration.ArrayRank == 0)
+                        Declaration.Storage = StorageClass::Local;
+                    return Declaration;
                 }
 
                 if (FindTopLevel(Value.Tokens, TokenKind::Equal, 0) != Npos)
@@ -1437,7 +1462,10 @@ namespace dbc::language::detail
                         }
                     }
                 }
-                Result.Body = ParseBlock({"ENDFUNCTION"});
+                {
+                    const FunctionBodyScope Scope(InFunction_);
+                    Result.Body = ParseBlock({"ENDFUNCTION"});
+                }
                 if (AtEnd())
                 {
                     AddError(Program_.Diagnostics, "DBC1214", "FUNCTION has no matching ENDFUNCTION", Header.Span);
@@ -1551,9 +1579,17 @@ namespace dbc::language::detail
                         ++Position;
                         if (Position < End && Tokens[Position].Kind == TokenKind::Word)
                         {
-                            Field.DeclaredType = NamedType(TokenText(Source_, Tokens[Position]));
-                            Field.Span = Merge(Field.Span, Tokens[Position].Span);
-                            ++Position;
+                            std::size_t TypeEnd = Position + 1;
+                            if (TypeEnd < End && Tokens[TypeEnd].Kind == TokenKind::Word &&
+                                IsWord(Source_, Tokens[Position], "DOUBLE") &&
+                                (IsWord(Source_, Tokens[TypeEnd], "INTEGER") ||
+                                 IsWord(Source_, Tokens[TypeEnd], "FLOAT")))
+                            {
+                                ++TypeEnd;
+                            }
+                            Field.DeclaredType = NamedType(JoinWords(Tokens, Position, TypeEnd));
+                            Field.Span = Merge(Field.Span, Tokens[TypeEnd - 1].Span);
+                            Position = TypeEnd;
                         }
                     }
                     Output.push_back(std::move(Field));
@@ -1823,6 +1859,7 @@ namespace dbc::language::detail
             std::set<std::string> ArrayNames_;
             std::size_t Position_ = 0;
             std::size_t Depth_ = 0;
+            bool InFunction_ = false;
         };
     } // namespace
 

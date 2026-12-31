@@ -1137,3 +1137,61 @@ TEST_CASE("Numeric conversion rejects non-finite values and the exact exclusive 
     CHECK_FALSE(NullRecord.ConvertTo(NullRecord.Type(), Converted, Error));
     CHECK_NOTHROW(NullRecord.Clone());
 }
+
+TEST_CASE("DBPro bare AS declarations in FUNCTION stay local and inline multi-word TYPE fields run cleanly")
+{
+    const auto Module = Compile("type Vec2 x as float y as float endtype\n"
+                                "type Wide a as double integer b as double float c as integer endtype\n"
+                                "p as Vec2\n"
+                                "p.x = 1.25\n"
+                                "p.y = 2.5\n"
+                                "scalar# = ComputeScalar()\n"
+                                "made as Vec2\n"
+                                "made = MakeVec()\n"
+                                "madeX# = made.x\n"
+                                "madeY# = made.y\n"
+                                "outerX# = p.x\n"
+                                "w as Wide\n"
+                                "w.a = 5000000000\n"
+                                "w.b = 3.75\n"
+                                "w.c = 9\n"
+                                "bigA as double integer\n"
+                                "bigA = w.a\n"
+                                "wideB# = w.b\n"
+                                "wideC = w.c\n"
+                                "end\n"
+                                "function ComputeScalar()\n"
+                                "  v as float = 1.5\n"
+                                "  if 1\n"
+                                "    bonus as float = 2.25\n"
+                                "    v = v + bonus\n"
+                                "  endif\n"
+                                "  exitfunction v\n"
+                                "endfunction 0.0\n"
+                                "function MakeVec()\n"
+                                "  p as Vec2\n"
+                                "  p.x = 7.5\n"
+                                "  p.y = 11.25\n"
+                                "endfunction p\n",
+                                dbc::language::LanguageProfile::DbPro);
+    TestHost Host;
+    dbc::vm::ExecutionSession Session;
+    REQUIRE(Session.Prepare(Module, Host));
+    RunToCompletion(Session);
+
+    REQUIRE(Session.Global("scalar#") != nullptr);
+    CHECK(Session.Global("scalar#")->AsReal() == doctest::Approx(3.75));
+    REQUIRE(Session.Global("madeX#") != nullptr);
+    CHECK(Session.Global("madeX#")->AsReal() == doctest::Approx(7.5));
+    REQUIRE(Session.Global("madeY#") != nullptr);
+    CHECK(Session.Global("madeY#")->AsReal() == doctest::Approx(11.25));
+    // Outer non-GLOBAL `p` must remain untouched by bare `p as Vec2` inside MakeVec.
+    REQUIRE(Session.Global("outerX#") != nullptr);
+    CHECK(Session.Global("outerX#")->AsReal() == doctest::Approx(1.25));
+    REQUIRE(Session.Global("bigA") != nullptr);
+    CHECK(Session.Global("bigA")->AsInteger() == 5000000000LL);
+    REQUIRE(Session.Global("wideB#") != nullptr);
+    CHECK(Session.Global("wideB#")->AsReal() == doctest::Approx(3.75));
+    REQUIRE(Session.Global("wideC") != nullptr);
+    CHECK(Session.Global("wideC")->AsInteger() == 9);
+}

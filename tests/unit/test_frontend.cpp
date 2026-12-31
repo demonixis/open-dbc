@@ -1353,3 +1353,54 @@ TEST_CASE("An expression that ends early is reported at its last token")
         CHECK(Diagnostic.Span.Begin.Column == 7);
     }
 }
+
+TEST_CASE("DBPro bare AS declarations inside FUNCTION are local and inline TYPE parses multi-word types")
+{
+    const dbc::language::Program Program = dbc::language::Compile(Source(
+        "type Vec2 x as float y as float endtype\n"
+        "type Wide a as double integer b as double float c as integer endtype\n"
+        "p as Vec2\n"
+        "p.x = 1.0\n"
+        "w as Wide\n"
+        "w.a = 5000000000\n"
+        "w.b = 3.25\n"
+        "w.c = 7\n"
+        "r# = MakeScalar()\n"
+        "q as Vec2\n"
+        "q = MakeVec()\n"
+        "end\n"
+        "function MakeScalar()\n"
+        "  v as float = 1.5\n"
+        "  exitfunction v\n"
+        "endfunction 0.0\n"
+        "function MakeVec()\n"
+        "  p as Vec2\n"
+        "  p.x = 4.5\n"
+        "  p.y = 9.0\n"
+        "endfunction p\n",
+        dbc::language::LanguageProfile::DbPro, "dbpro-bare-as-and-inline-type.dba"));
+    for (const dbc::language::Diagnostic& Diagnostic : Program.Diagnostics)
+        INFO(dbc::language::FormatDiagnostic(*Program.Source, Diagnostic));
+    REQUIRE_FALSE(Program.HasErrors());
+    REQUIRE(Program.Types.size() == 2);
+    REQUIRE(Program.Types[1].Fields.size() == 3);
+    CHECK(Program.Types[1].Fields[0].Name == "A");
+    CHECK(Program.Types[1].Fields[0].DeclaredType.Kind == dbc::language::TypeKind::Integer);
+    CHECK(Program.Types[1].Fields[0].DeclaredType.Width == dbc::language::IntegerWidth::Int64);
+    CHECK(Program.Types[1].Fields[1].Name == "B");
+    CHECK(Program.Types[1].Fields[1].DeclaredType.Kind == dbc::language::TypeKind::Real);
+    CHECK(Program.Types[1].Fields[2].Name == "C");
+    CHECK(Program.Types[1].Fields[2].DeclaredType.Kind == dbc::language::TypeKind::Integer);
+    REQUIRE(Program.Functions.size() == 2);
+    CHECK(Program.Functions[0].ReturnType.Kind == dbc::language::TypeKind::Real);
+    CHECK(Program.Functions[1].ReturnType.Kind == dbc::language::TypeKind::UserDefined);
+    CHECK(Program.Functions[1].ReturnType.Name == "VEC2");
+
+    // Classic still rejects bare AS inside FUNCTION with DBC2046 only (no spurious DBC2017).
+    const dbc::language::Program Classic = dbc::language::Compile(Source("function Bad()\n"
+                                                                         "  v as float\n"
+                                                                         "endfunction\n",
+                                                                         dbc::language::LanguageProfile::Dbc));
+    CHECK(HasCode(Classic, "DBC2046"));
+    CHECK_FALSE(HasCode(Classic, "DBC2017"));
+}
