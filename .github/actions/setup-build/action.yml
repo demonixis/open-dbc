@@ -22,7 +22,7 @@ runs:
 
     # Third-party dependencies (DXC/LLVM above all) dominate the build. Pull requests read the cache
     # without adding to it, so that they do not push the caches of main out of the storage quota.
-    - uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
+    - uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
       with:
         key: ${{ inputs.job }}
         max-size: ${{ inputs.ccache-size }}
