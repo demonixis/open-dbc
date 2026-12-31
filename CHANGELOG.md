@@ -46,3 +46,16 @@ First public release.
   with `DBC2049`, which names the plugin.
 - DBPro's `SET GLOBAL OBJECT CREATION` draw orders, level of detail models, memblocks kept
   with objects and in DBO files, `REDUCE MESH`, `CONVERT OBJECT FVF` and `MAKE EMITTER`.
+- DarkBASIC Classic CD1/CD2 compatibility fixes: short-palette 4/8-bit BMP expansion and
+  RGBA32 model texture conversion, DirectX text `.X` material-list repair, inert AVI header
+  dimensions, MIDI-first `LOAD MUSIC`, case-insensitive `#INCLUDE`/`OPEN TO READ`/`FILE EXIST`,
+  and Windows-1252 text transcoding.
+- DBPro parity improvements: local scoping for bare `x AS Type` inside `FUNCTION`, inline
+  multi-word `TYPE` fields (`DOUBLE INTEGER`, `DOUBLE FLOAT`), corrected `CLONE OBJECT`,
+  `CREATE BITMAP` and `CALL DLL` arities, and 35 unlocked non-3D commands (`FASTSYNC`,
+  clipboard/registry, backbuffer queries, `RECORD SOUND`/`SAVE SOUND`, directory/drive
+  queries, `EXECUTE FILE`, `GET MEMBLOCK PTR`, and `LOAD DLL`/`CALL DLL`/system memory).
+- Dual-target macOS builds: full unsandboxed desktop target (`net.demonixis.opendbc.desktop`)
+  and sandboxed Mac App Store / TestFlight target (`macos-mas` preset, `net.demonixis.opendbc`,
+  Metal-only, App Sandbox entitlements, `PrivacyInfo.xcprivacy`, security-scoped bookmarks,
+  native macOS app menu, and sandbox guards).
