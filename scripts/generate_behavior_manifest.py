@@ -1968,6 +1968,58 @@ UNIT_WITNESSES += tuple(
     )
 )
 
+DBPRO_DLL_TEST = "test_dll.cpp::DBPro DLL commands load OpenDBC plugins, lock the backbuffer and resolve memblock addresses"
+UNIT_WITNESSES += tuple(
+    ("dbpro", kind, name, code, oracle, DBPRO_DLL_TEST)
+    for kind, name, code, oracle in (
+        ("Command", "LOAD DLL", 'load dll "test_dll_plugin.dll", 1\n', "native-plugin-call"),
+        ("Command", "DELETE DLL", "delete dll 1\n", "native-plugin-call"),
+        ("Command", "CALL DLL", 'call dll 1, "greet", "Bill"\n', "native-plugin-call"),
+        ("Function", "CALL DLL", 'value = call dll(1, "add_integers", 40, 2)\n', "native-plugin-call"),
+        ("Function", "DLL EXIST", "value = dll exist(1)\n", "native-plugin-call"),
+        ("Function", "DLL CALL EXIST", 'value = dll call exist(1, "add_integers")\n', "native-plugin-call"),
+        ("Function", "GET MEMBLOCK PTR", "value = get memblock ptr(1)\n", "native-plugin-call"),
+        ("Command", "LOCK BACKBUFFER", "lock backbuffer\n", "native-plugin-backbuffer"),
+        ("Command", "UNLOCK BACKBUFFER", "unlock backbuffer\n", "native-plugin-backbuffer"),
+        ("Function", "GET BACKBUFFER WIDTH", "value# = get backbuffer width()\n", "native-plugin-backbuffer"),
+        ("Function", "GET BACKBUFFER HEIGHT", "value# = get backbuffer height()\n", "native-plugin-backbuffer"),
+        ("Function", "GET BACKBUFFER DEPTH", "value# = get backbuffer depth()\n", "native-plugin-backbuffer"),
+        ("Function", "GET BACKBUFFER PITCH", "value# = get backbuffer pitch()\n", "native-plugin-backbuffer"),
+        ("Function", "GET BACKBUFFER PTR", "value = get backbuffer ptr()\n", "native-plugin-backbuffer"),
+    )
+)
+
+DBPRO_UNLOCKED_TEST = (
+    "test_engine_builtins.cpp::DBPro host, filesystem, audio recording, clipboard, registry and fastsync commands "
+    "preserve observable state"
+)
+UNIT_WITNESSES += tuple(
+    ("dbpro", kind, name, code, oracle, DBPRO_UNLOCKED_TEST)
+    for kind, name, code, oracle in (
+        ("Command", "FASTSYNC", "fastsync\n", "frame-boundary"),
+        ("Command", "ALWAYS ACTIVE ON", "always active on\n", "vm-state"),
+        ("Command", "ALWAYS ACTIVE OFF", "always active off\n", "vm-state"),
+        ("Function", "GET CLIPBOARD$", "value$ = get clipboard$()\n", "host-state"),
+        ("Command", "WRITE TO CLIPBOARD", 'write to clipboard "OpenDBC DBPro"\n', "host-state"),
+        ("Function", "GET REGISTRY", 'value = get registry("Software\\OpenDBC", "Score")\n', "registry-file-state"),
+        ("Command", "WRITE TO REGISTRY", 'write to registry "Software\\OpenDBC", "Score", 10\n', "registry-file-state"),
+        ("Command", "RECORD SOUND", "record sound 13, 1\n", "audio-capture-validation"),
+        ("Command", "STOP RECORDING SOUND", "stop recording sound\n", "audio-capture-state"),
+        ("Command", "SAVE SOUND", 'save sound "saved.wav", 3\n', "audio-wave-file"),
+        ("Command", "CD", 'cd "."\n', "filesystem-state"),
+        ("Command", "DIR", "dir\n", "filesystem-state"),
+        ("Command", "DRIVELIST", "drivelist\n", "filesystem-state"),
+        ("Command", "EXECUTE FILE", 'execute file "document.txt", "--page 2", "working", 1\n', "host-launch"),
+        ("Command", "PERFORM CHECKLIST FOR DRIVES", "perform checklist for drives\n", "checklist-state"),
+        ("Command", "READ DIRBLOCK", 'read dirblock 3, "restored"\n', "filesystem-state"),
+        ("Command", "WRITE DIRBLOCK", 'write dirblock 3, "source"\n', "filesystem-state"),
+        ("Command", "EXIT PROMPT", 'exit prompt "Complete", "Finished safely"\n', "host-state"),
+        ("Function", "SYSTEM DMEM AVAILABLE", "value# = system dmem available()\n", "host-system-query"),
+        ("Function", "SYSTEM SMEM AVAILABLE", "value# = system smem available()\n", "host-system-query"),
+        ("Function", "SYSTEM TMEM AVAILABLE", "value# = system tmem available()\n", "host-system-query"),
+    )
+)
+
 def inspect(opendbc: Path, source: Path, profile: str, what: str) -> dict:
     result = subprocess.run([str(opendbc), "inspect", str(source), "--json", "--dialect", profile],
                             text=True, capture_output=True, check=False)

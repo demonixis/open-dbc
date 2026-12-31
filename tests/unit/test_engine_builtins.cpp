@@ -8332,7 +8332,7 @@ TEST_CASE("Classic host core clipboard and measurable system queries expose obse
     CHECK_FALSE(Command(
         dbc::language::SymbolId::Command_ExecuteFile,
         {BuiltinValue::FromString("missing-tool"), BuiltinValue::FromString(""), BuiltinValue::FromString("")}));
-    CHECK(Error == "Unsupported command: EXECUTE FILE");
+    CHECK(Error == "host target is unavailable");
     Context.Profile = dbc::language::LanguageProfile::Dbc;
 
     REQUIRE(Command(dbc::language::SymbolId::Command_ExitPrompt,
@@ -12461,4 +12461,216 @@ TEST_CASE("DBPro REDUCE MESH makes boxes of a mesh and CONVERT OBJECT FVF sets w
         CHECK(Geometry().DiffuseColors.size() == Count);
         CHECK_FALSE(Command(SymbolId::Command_ConvertObjectFvf, {9, 0x152}));
     }
+}
+
+TEST_CASE("DBPro CLONE OBJECT 3-arg and CREATE BITMAP 4-arg validate their optional flags")
+{
+    dbc::EngineKernel Kernel;
+    REQUIRE(Kernel.Initialize("dbpro-arity-fixes", 64, 64));
+    Kernel.ConfigureRuntimeCompatibility(dbc::RuntimeCompatibilityPolicy::Professional());
+    BuiltinContext Context;
+    Context.Kernel = &Kernel;
+    Context.Profile = dbc::language::LanguageProfile::DbPro;
+    std::string Error;
+    using dbc::language::SymbolId;
+    const auto Command = [&](SymbolId Symbol, std::initializer_list<BuiltinValue> Arguments)
+    {
+        Error.clear();
+        return InvokeCommand(Context, Symbol, std::vector<BuiltinValue>(Arguments), Error);
+    };
+
+    REQUIRE_MESSAGE(
+        Command(SymbolId::Command_MakeObjectCube, {BuiltinValue::FromNumber(1), BuiltinValue::FromNumber(10)}), Error);
+    REQUIRE_MESSAGE(Command(SymbolId::Command_CloneObject,
+                            {BuiltinValue::FromNumber(2), BuiltinValue::FromNumber(1), BuiltinValue::FromNumber(0)}),
+                    Error);
+    REQUIRE_MESSAGE(Command(SymbolId::Command_CloneObject,
+                            {BuiltinValue::FromNumber(3), BuiltinValue::FromNumber(1), BuiltinValue::FromNumber(1)}),
+                    Error);
+    CHECK(Kernel.Objects().ObjectExist(2) == 1);
+    CHECK(Kernel.Objects().ObjectExist(3) == 1);
+    CHECK_FALSE(Command(SymbolId::Command_CloneObject,
+                        {BuiltinValue::FromNumber(4), BuiltinValue::FromNumber(1), BuiltinValue::FromNumber(2)}));
+    CHECK(Error.find("CLONE OBJECT share flag") != std::string::npos);
+
+    REQUIRE_MESSAGE(Command(SymbolId::Command_CreateBitmap,
+                            {BuiltinValue::FromNumber(1), BuiltinValue::FromNumber(16), BuiltinValue::FromNumber(12),
+                             BuiltinValue::FromNumber(0)}),
+                    Error);
+    REQUIRE_MESSAGE(Command(SymbolId::Command_CreateBitmap,
+                            {BuiltinValue::FromNumber(2), BuiltinValue::FromNumber(24), BuiltinValue::FromNumber(8),
+                             BuiltinValue::FromNumber(1)}),
+                    Error);
+    CHECK(Kernel.ImageStoreRef().BitmapExist(1) == 1);
+    CHECK(Kernel.ImageStoreRef().BitmapExist(2) == 1);
+    CHECK(Kernel.ImageStoreRef().BitmapWidth(2) == 24);
+    CHECK(Kernel.ImageStoreRef().BitmapHeight(2) == 8);
+    CHECK_FALSE(Command(SymbolId::Command_CreateBitmap,
+                        {BuiltinValue::FromNumber(3), BuiltinValue::FromNumber(16), BuiltinValue::FromNumber(16),
+                         BuiltinValue::FromNumber(2)}));
+    CHECK(Error.find("CREATE BITMAP system memory mode") != std::string::npos);
+}
+
+TEST_CASE("DBPro host, filesystem, audio recording, clipboard, registry and fastsync commands "
+          "preserve observable state")
+{
+    const auto Suffix = dbc::testing::UniqueSuffix();
+    const std::filesystem::path Root =
+        std::filesystem::temp_directory_path() / ("opendbc-dbpro-unlocked-" + std::to_string(Suffix));
+    REQUIRE(std::filesystem::create_directories(Root / "working"));
+    REQUIRE(std::filesystem::create_directories(Root / "source/nested"));
+    {
+        std::ofstream Data(Root / "source/nested/data.bin", std::ios::binary);
+        const char Bytes[] = {5, 6, 7, 8};
+        Data.write(Bytes, sizeof(Bytes));
+    }
+
+    dbc::EngineKernel Kernel;
+    REQUIRE(Kernel.Initialize("dbpro-unlocked", 64, 48));
+    Kernel.ConfigureRuntimeCompatibility(dbc::RuntimeCompatibilityPolicy::Professional());
+    BuiltinContext Context;
+    Context.Kernel = &Kernel;
+    Context.Profile = dbc::language::LanguageProfile::DbPro;
+    Context.AssetRoot = Root;
+    Context.RegistryPath = Root / "registry.json";
+    std::vector<std::string> OutputLines;
+    Context.Output = [&](std::string_view Text) { OutputLines.emplace_back(Text); };
+    dbc::interpreter::HostFileLaunchRequest CapturedLaunch;
+    int LaunchCount = 0;
+    Context.LaunchFile = [&](const dbc::interpreter::HostFileLaunchRequest& Request, std::string&)
+    {
+        CapturedLaunch = Request;
+        ++LaunchCount;
+        return true;
+    };
+
+    std::string Error;
+    using dbc::language::SymbolId;
+    const auto Command = [&](SymbolId Symbol, std::initializer_list<BuiltinValue> Arguments = {})
+    {
+        Error.clear();
+        return InvokeCommand(Context, Symbol, std::vector<BuiltinValue>(Arguments), Error);
+    };
+    const auto Number = [&](SymbolId Symbol, std::initializer_list<BuiltinValue> Arguments = {})
+    {
+        BuiltinValue Result;
+        Error.clear();
+        REQUIRE_MESSAGE(InvokeFunction(Context, Symbol, std::vector<BuiltinValue>(Arguments), Result, Error), Error);
+        return Result.AsNumber();
+    };
+    const auto String = [&](SymbolId Symbol, std::initializer_list<BuiltinValue> Arguments = {})
+    {
+        BuiltinValue Result;
+        Error.clear();
+        REQUIRE_MESSAGE(InvokeFunction(Context, Symbol, std::vector<BuiltinValue>(Arguments), Result, Error), Error);
+        return Result.AsString();
+    };
+
+    // FASTSYNC (0-arg and 1-arg) via the VM host boundary.
+    {
+        EngineBuiltinHost Host(Context);
+        const auto Sync0 =
+            Host.Invoke({1, SymbolId::Command_Fastsync, {}, {dbc::language::TypeKind::Void, {}}, false});
+        CHECK(Sync0.State == dbc::vm::BuiltinState::CompletedAndSuspend);
+        CHECK(Sync0.Wait.Kind == dbc::vm::SuspensionKind::FrameBoundary);
+        const std::array Arg1{dbc::vm::Value::Integer(1)};
+        const auto Sync1 =
+            Host.Invoke({2, SymbolId::Command_Fastsync, Arg1, {dbc::language::TypeKind::Void, {}}, false});
+        CHECK(Sync1.State == dbc::vm::BuiltinState::CompletedAndSuspend);
+        CHECK(Sync1.Wait.Kind == dbc::vm::SuspensionKind::FrameBoundary);
+    }
+
+    // ALWAYS ACTIVE ON / OFF.
+    REQUIRE_MESSAGE(Command(SymbolId::Command_AlwaysActiveOff), Error);
+    CHECK_FALSE(Kernel.Core().AlwaysActive());
+    REQUIRE_MESSAGE(Command(SymbolId::Command_AlwaysActiveOn), Error);
+    CHECK(Kernel.Core().AlwaysActive());
+
+    // Clipboard & Registry.
+    const std::string ClipboardText = "OpenDBC DBPro clipboard " + std::to_string(Suffix);
+    REQUIRE_MESSAGE(Command(SymbolId::Command_WriteToClipboard, {BuiltinValue::FromString(ClipboardText)}), Error);
+    CHECK(String(SymbolId::Function_GetClipboardString) == ClipboardText);
+    REQUIRE_MESSAGE(Command(SymbolId::Command_WriteToRegistry,
+                            {BuiltinValue::FromString("Software\\OpenDBC"), BuiltinValue::FromString("Score"),
+                             BuiltinValue::FromNumber(10)}),
+                    Error);
+    CHECK(Number(SymbolId::Function_GetRegistry,
+                 {BuiltinValue::FromString("Software\\OpenDBC"), BuiltinValue::FromString("Score")}) == 10.0);
+
+    // Sound recording validation & WAV save via memblock sound.
+    {
+        std::string MemError;
+        std::vector<std::uint8_t> PcmSound(28 + 32, 0);
+        const auto Put32 = [&](std::size_t Offset, std::uint32_t Value)
+        {
+            for (std::size_t Shift = 0; Shift < 4; ++Shift)
+                PcmSound[Offset + Shift] = static_cast<std::uint8_t>((Value >> (Shift * 8)) & 0xFFu);
+        };
+        Put32(0, 1);     // PCM
+        Put32(4, 1);     // mono
+        Put32(8, 22050); // sample rate
+        Put32(12, 44100);
+        Put32(16, 2);
+        Put32(20, 16);
+        Put32(24, 0);
+        REQUIRE_MESSAGE(Kernel.Memblocks().ReplaceMemblock(1, PcmSound, &MemError), MemError);
+        REQUIRE_MESSAGE(Command(SymbolId::Command_MakeSoundFromMemblock,
+                                {BuiltinValue::FromNumber(3), BuiltinValue::FromNumber(1)}),
+                        Error);
+        REQUIRE_MESSAGE(
+            Command(SymbolId::Command_SaveSound, {BuiltinValue::FromString("saved.wav"), BuiltinValue::FromNumber(3)}),
+            Error);
+        CHECK(std::filesystem::is_regular_file(Root / "saved.wav"));
+        REQUIRE_MESSAGE(Command(SymbolId::Command_StopRecordingSound), Error);
+        CHECK_FALSE(Command(SymbolId::Command_RecordSound,
+                            {BuiltinValue::FromNumber(0), BuiltinValue::FromNumber(1)}));
+    }
+
+    // Filesystem, directory listing, drives, DIRBLOCK, EXECUTE FILE.
+    REQUIRE_MESSAGE(Command(SymbolId::Command_Cd, {BuiltinValue::FromString("source/nested")}), Error);
+    REQUIRE_MESSAGE(Command(SymbolId::Command_Cd, {BuiltinValue::FromString("../..")}), Error);
+    CHECK(std::filesystem::equivalent(std::filesystem::path(String(SymbolId::Function_GetDirString)), Root));
+    REQUIRE_MESSAGE(Command(SymbolId::Command_Dir), Error);
+    CHECK_FALSE(OutputLines.empty());
+    const std::size_t DirLines = OutputLines.size();
+    REQUIRE_MESSAGE(Command(SymbolId::Command_Drivelist), Error);
+    CHECK(OutputLines.size() > DirLines);
+    REQUIRE_MESSAGE(Command(SymbolId::Command_PerformChecklistForDrives), Error);
+    CHECK_FALSE(Context.Checklist.empty());
+    REQUIRE_MESSAGE(Command(SymbolId::Command_ExecuteFile,
+                            {BuiltinValue::FromString("document.txt"), BuiltinValue::FromString("--page 2"),
+                             BuiltinValue::FromString("working"), BuiltinValue::FromNumber(1)}),
+                    Error);
+    CHECK(LaunchCount == 1);
+    CHECK(CapturedLaunch.WaitForTermination);
+
+    REQUIRE_MESSAGE(
+        Command(SymbolId::Command_OpenToWrite, {BuiltinValue::FromNumber(3), BuiltinValue::FromString("dir.pack")}),
+        Error);
+    REQUIRE_MESSAGE(
+        Command(SymbolId::Command_WriteDirblock, {BuiltinValue::FromNumber(3), BuiltinValue::FromString("source")}),
+        Error);
+    REQUIRE_MESSAGE(Command(SymbolId::Command_CloseFile, {BuiltinValue::FromNumber(3)}), Error);
+    REQUIRE_MESSAGE(
+        Command(SymbolId::Command_OpenToRead, {BuiltinValue::FromNumber(3), BuiltinValue::FromString("dir.pack")}),
+        Error);
+    REQUIRE_MESSAGE(
+        Command(SymbolId::Command_ReadDirblock, {BuiltinValue::FromNumber(3), BuiltinValue::FromString("restored")}),
+        Error);
+    REQUIRE_MESSAGE(Command(SymbolId::Command_CloseFile, {BuiltinValue::FromNumber(3)}), Error);
+    CHECK(std::filesystem::is_regular_file(Root / "restored/nested/data.bin"));
+
+    // EXIT PROMPT & SYSTEM *MEM AVAILABLE.
+    REQUIRE_MESSAGE(Command(SymbolId::Command_ExitPrompt,
+                            {BuiltinValue::FromString("Complete"), BuiltinValue::FromString("Finished safely")}),
+                    Error);
+    REQUIRE(Context.PendingExitPrompt.has_value());
+    CHECK(Context.PendingExitPrompt->first == "Complete");
+    CHECK(Context.PendingExitPrompt->second == "Finished safely");
+    CHECK(Number(SymbolId::Function_SystemDmemAvailable) > 0.0);
+    CHECK(Number(SymbolId::Function_SystemSmemAvailable) > 0.0);
+    CHECK(Number(SymbolId::Function_SystemTmemAvailable) > 0.0);
+
+    std::error_code CleanupError;
+    std::filesystem::remove_all(Root, CleanupError);
 }

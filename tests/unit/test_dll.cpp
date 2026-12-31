@@ -39,12 +39,15 @@ namespace
     class Program
     {
       public:
-        Program()
+        explicit Program(dbc::language::LanguageProfile Profile = dbc::language::LanguageProfile::Dbc)
         {
-            REQUIRE(Kernel_.Initialize("classic-dll", 64, 64));
-            Kernel_.ConfigureRuntimeCompatibility(dbc::RuntimeCompatibilityPolicy::Classic());
+            REQUIRE(Kernel_.Initialize(Profile == dbc::language::LanguageProfile::DbPro ? "dbpro-dll" : "classic-dll",
+                                       64, 64));
+            Kernel_.ConfigureRuntimeCompatibility(Profile == dbc::language::LanguageProfile::DbPro
+                                                      ? dbc::RuntimeCompatibilityPolicy::Professional()
+                                                      : dbc::RuntimeCompatibilityPolicy::Classic());
             Context_.Kernel = &Kernel_;
-            Context_.Profile = dbc::language::LanguageProfile::Dbc;
+            Context_.Profile = Profile;
             Context_.AssetRoot = TEST_PLUGIN_DIR;
         }
 
@@ -165,6 +168,47 @@ TEST_CASE("Classic DLL commands load OpenDBC plugins and call them with typed va
 
     Basic.Context().Profile = dbc::language::LanguageProfile::DbPro;
     CHECK_FALSE(Basic.Command(SymbolId::Command_LoadDll, {Integer(1), Integer(1)}));
+}
+
+TEST_CASE("DBPro DLL commands load OpenDBC plugins, lock the backbuffer and resolve memblock addresses")
+{
+    Program Basic(dbc::language::LanguageProfile::DbPro);
+    Basic.Require(SymbolId::Command_LoadDll, {Text("test_dll_plugin.dll"), Integer(1)});
+    CHECK(Basic.Value(SymbolId::Function_DllExist, {Integer(1)}) == 1.0);
+    CHECK(Basic.Value(SymbolId::Function_DllCallExist, {Integer(1), Text("add_integers")}) == 1.0);
+    CHECK(Basic.Value(SymbolId::Function_CallDll, {Integer(1), Text("add_integers"), Integer(40), Integer(2)}) == 42.0);
+    Basic.Require(SymbolId::Command_CallDll, {Integer(1), Text("greet"), Text("Bill")});
+
+    std::string Error;
+    REQUIRE(Basic.Kernel().Memblocks().MakeMemblock(1, 32, &Error));
+    const double Address = Basic.Value(SymbolId::Function_GetMemblockPtr, {Integer(1)});
+    CHECK(Address == 16777216.0);
+    Basic.Require(SymbolId::Command_CallDll,
+                  {Integer(1), Text("fill_memblock"), Integer(Address + 4), Integer(4), Integer(11)});
+    int ByteValue = 0;
+    REQUIRE(Basic.Kernel().Memblocks().ReadMemblockByte(ByteValue, 1, 4, &Error));
+    CHECK(ByteValue == 11);
+
+    std::vector<std::uint8_t> Screen(12u + 4u * 2u * 4u, 0x20u);
+    const std::uint32_t Header[3] = {4u, 2u, 32u};
+    std::memcpy(Screen.data(), Header, sizeof(Header));
+    REQUIRE(Basic.Kernel().Memblocks().DecodeBitmap(0, Screen, "test", &Error));
+    Basic.Require(SymbolId::Command_LockBackbuffer, {});
+    const double BackbufferPtr = Basic.Value(SymbolId::Function_GetBackbufferPtr, {});
+    CHECK(BackbufferPtr == 4096.0);
+    CHECK(Basic.Value(SymbolId::Function_GetBackbufferWidth, {}) == 4.0);
+    CHECK(Basic.Value(SymbolId::Function_GetBackbufferHeight, {}) == 2.0);
+    CHECK(Basic.Value(SymbolId::Function_GetBackbufferDepth, {}) == 32.0);
+    CHECK(Basic.Value(SymbolId::Function_GetBackbufferPitch, {}) == 16.0);
+    Basic.Require(SymbolId::Command_CallDll,
+                  {Integer(1), Text("fill_memblock"), Integer(BackbufferPtr), Integer(4), Integer(200)});
+    Basic.Require(SymbolId::Command_UnlockBackbuffer, {});
+    std::vector<std::uint8_t> Drawn;
+    REQUIRE(Basic.Kernel().Memblocks().EncodeBitmap(Drawn, 0, "test", &Error));
+    CHECK(Drawn[12] == 200);
+
+    Basic.Require(SymbolId::Command_DeleteDll, {Integer(1)});
+    CHECK(Basic.Value(SymbolId::Function_DllExist, {Integer(1)}) == 0.0);
 }
 
 TEST_CASE("LOCK BACKBUFFER lends the screen to plugins and UNLOCK BACKBUFFER draws it back")

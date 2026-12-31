@@ -473,7 +473,7 @@ Type legend: `number` accepts historical numeric coercion; `output` is assigned 
 | `BOB WIDTH` | Function | 1 | number -> real | Implemented | Classic help | DarkBASIC Classic function implemented with an observable contract. |
 | `BOB X` | Function | 1 | number -> real | Implemented | Classic help | DarkBASIC Classic function implemented with an observable contract. |
 | `BOB Y` | Function | 1 | number -> real | Implemented | Classic help | DarkBASIC Classic function implemented with an observable contract. |
-| `CALL DLL` | Function | 2-11 | number, string, any, any, any, any, any, any, any, any, any -> real | Implemented | Classic help | DarkBASIC Classic function implemented with an observable contract. |
+| `CALL DLL` | Function | 2-11 | number, string, any, any, any, any, any, any, any, any, any -> real | Implemented | Classic help, DBPro snapshot | DarkBASIC Classic function implemented with an observable contract. |
 | `CAMERA ANGLE X` | Function | 0 | none -> real | Implemented | Classic help, DBPro snapshot | DarkBASIC Classic function implemented with an observable contract. |
 | `CAMERA ANGLE Y` | Function | 0 | none -> real | Implemented | Classic help, DBPro snapshot | DarkBASIC Classic function implemented with an observable contract. |
 | `CAMERA ANGLE Z` | Function | 0 | none -> real | Implemented | Classic help, DBPro snapshot | DarkBASIC Classic function implemented with an observable contract. |

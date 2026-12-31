@@ -1,23 +1,13 @@
 profile	symbol_id	kind	name	disposition	family	proof	prerequisite
-dbpro	Command_AlwaysActiveOff	Command	ALWAYS ACTIVE OFF	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Command_AlwaysActiveOn	Command	ALWAYS ACTIVE ON	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_AppendObjectAnimation	Command	APPEND OBJECT ANIMATION	Target	3d	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Command_CallDll	Command	CALL DLL	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Command_Cd	Command	CD	Target	audio	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_ClearAllObjectKeyframes	Command	CLEAR ALL OBJECT KEYFRAMES	Target	input	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_ClearObjectKeyframe	Command	CLEAR OBJECT KEYFRAME	Target	input	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_CreateVertexShaderFromFile	Command	CREATE VERTEX SHADER FROM FILE	Target	file	dbpro-reference	engine-subsystem-and-oracle
-dbpro	Command_DeleteDll	Command	DELETE DLL	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_DeleteVertexShader	Command	DELETE VERTEX SHADER	Target	core	dbpro-reference	engine-subsystem-and-oracle
-dbpro	Command_Dir	Command	DIR	Target	file	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_DisableSystemkeys	Command	DISABLE SYSTEMKEYS	Study	input	dbc-help,dbpro-reference	cross-platform-key-map
 dbpro	Command_DisableTnl	Command	DISABLE TNL	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Command_Drivelist	Command	DRIVELIST	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_EnableSystemkeys	Command	ENABLE SYSTEMKEYS	Study	input	dbc-help,dbpro-reference	cross-platform-key-map
 dbpro	Command_EnableTnl	Command	ENABLE TNL	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Command_ExecuteFile	Command	EXECUTE FILE	Target	file	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Command_ExitPrompt	Command	EXIT PROMPT	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Command_Fastsync	Command	FASTSYNC	Target	core	dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_FtpConnect	Command	FTP CONNECT	Never	ftp	dbc-help,dbpro-reference	none
 dbpro	Command_FtpDeleteFile	Command	FTP DELETE FILE	Never	ftp	dbc-help,dbpro-reference	none
 dbpro	Command_FtpDisconnect	Command	FTP DISCONNECT	Never	ftp	dbc-help,dbpro-reference	none
@@ -29,19 +19,13 @@ dbpro	Command_FtpPutFile	Command	FTP PUT FILE	Never	ftp	dbc-help,dbpro-reference
 dbpro	Command_FtpSetDir	Command	FTP SET DIR	Never	ftp	dbc-help,dbpro-reference	none
 dbpro	Command_FtpTerminate	Command	FTP TERMINATE	Never	ftp	dbc-help,dbpro-reference	none
 dbpro	Command_LoadCdmusic	Command	LOAD CDMUSIC	Study	audio	dbc-help,dbpro-reference	typed-load-errors
-dbpro	Command_LoadDll	Command	LOAD DLL	Study	core	dbc-help,dbpro-reference	typed-load-errors
 dbpro	Command_LoadDvdAnimation	Command	LOAD DVD ANIMATION	Deferred	video	dbpro-reference	media-backend
 dbpro	Command_LoadStaticObjects	Command	LOAD STATIC OBJECTS	Study	3d	dbc-help,dbpro-reference	typed-load-errors
-dbpro	Command_LockBackbuffer	Command	LOCK BACKBUFFER	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_MakeStaticObject	Command	MAKE STATIC OBJECT	Target	3d	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Command_PerformChecklistForDrives	Command	PERFORM CHECKLIST FOR DRIVES	Target	file	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_PerformCsgDifference	Command	PERFORM CSG DIFFERENCE	Target	core	dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_PerformCsgIntersection	Command	PERFORM CSG INTERSECTION	Target	core	dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_PerformCsgUnion	Command	PERFORM CSG UNION	Target	core	dbpro-reference	engine-subsystem-and-oracle
-dbpro	Command_ReadDirblock	Command	READ DIRBLOCK	Target	file	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Command_RecordSound	Command	RECORD SOUND	Target	audio	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_SaveObjectAnimation	Command	SAVE OBJECT ANIMATION	Target	3d	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Command_SaveSound	Command	SAVE SOUND	Target	audio	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_SetDvdChapter	Command	SET DVD CHAPTER	Deferred	video	dbpro-reference	media-backend
 dbpro	Command_SetEax	Command	SET EAX	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_SetEmulationOff	Command	SET EMULATION OFF	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
@@ -51,21 +35,8 @@ dbpro	Command_SetMipmapMode	Command	SET MIPMAP MODE	Target	core	dbc-help,dbpro-r
 dbpro	Command_SetObjectKeyframe	Command	SET OBJECT KEYFRAME	Target	input	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_SetVertexShaderOff	Command	SET VERTEX SHADER OFF	Target	core	dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_SetVertexShaderOn	Command	SET VERTEX SHADER ON	Target	core	dbpro-reference	engine-subsystem-and-oracle
-dbpro	Command_StopRecordingSound	Command	STOP RECORDING SOUND	Target	audio	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_TextureBackdrop	Command	TEXTURE BACKDROP	Target	text	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Command_UnlockBackbuffer	Command	UNLOCK BACKBUFFER	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Command_WriteDirblock	Command	WRITE DIRBLOCK	Target	file	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Command_WriteToClipboard	Command	WRITE TO CLIPBOARD	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Command_WriteToRegistry	Command	WRITE TO REGISTRY	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Function_DllCallExist	Function	DLL CALL EXIST	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Function_DllExist	Function	DLL EXIST	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Function_EmulationMode	Function	EMULATION MODE	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Function_GetBackbufferDepth	Function	GET BACKBUFFER DEPTH	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Function_GetBackbufferHeight	Function	GET BACKBUFFER HEIGHT	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Function_GetBackbufferPitch	Function	GET BACKBUFFER PITCH	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Function_GetBackbufferPtr	Function	GET BACKBUFFER PTR	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Function_GetBackbufferWidth	Function	GET BACKBUFFER WIDTH	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Function_GetClipboardString	Function	GET CLIPBOARD$	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Function_GetFtpDirString	Function	GET FTP DIR$	Never	ftp	dbc-help,dbpro-reference	none
 dbpro	Function_GetFtpErrorString	Function	GET FTP ERROR$	Never	ftp	dbc-help,dbpro-reference	none
 dbpro	Function_GetFtpFailure	Function	GET FTP FAILURE	Never	ftp	dbc-help,dbpro-reference	none
@@ -74,11 +45,7 @@ dbpro	Function_GetFtpFileSize	Function	GET FTP FILE SIZE	Never	ftp	dbc-help,dbpr
 dbpro	Function_GetFtpFileType	Function	GET FTP FILE TYPE	Never	ftp	dbc-help,dbpro-reference	none
 dbpro	Function_GetFtpProgress	Function	GET FTP PROGRESS	Never	ftp	dbc-help,dbpro-reference	none
 dbpro	Function_GetFtpStatus	Function	GET FTP STATUS	Never	ftp	dbc-help,dbpro-reference	none
-dbpro	Function_GetMemblockPtr	Function	GET MEMBLOCK PTR	Target	memory	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Function_GetRegistryString	Function	GET REGISTRY$	Target	core	dbpro-reference	engine-subsystem-and-oracle
-dbpro	Function_SystemDmemAvailable	Function	SYSTEM DMEM AVAILABLE	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Function_SystemSmemAvailable	Function	SYSTEM SMEM AVAILABLE	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
-dbpro	Function_SystemTmemAvailable	Function	SYSTEM TMEM AVAILABLE	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Function_TotalDvdChapters	Function	TOTAL DVD CHAPTERS	Deferred	video	dbpro-reference	media-backend
 dbpro	Function_WindirString	Function	WINDIR$	Target	file	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_AddLightMapLight	Command	ADD LIGHT MAP LIGHT	Target	3d	dbpro-reference	engine-subsystem-and-oracle
@@ -211,7 +178,6 @@ dbpro	Command_WriteFilemapValue	Command	WRITE FILEMAP VALUE	Study	file	dbpro-ref
 dbpro	Command_WriteStringToRegistry	Command	WRITE STRING TO REGISTRY	Target	text	dbpro-reference	engine-subsystem-and-oracle
 dbpro	Function_ZbufferAvailable	Function	ZBUFFER AVAILABLE	Target	core	dbpro-reference	engine-subsystem-and-oracle
 dbpro	Function_ZfogAvailable	Function	ZFOG AVAILABLE	Target	core	dbpro-reference	engine-subsystem-and-oracle
-dbpro	Function_GetRegistry	Function	GET REGISTRY	Target	core	dbc-help,dbpro-reference	engine-subsystem-and-oracle
 dbpro	Command_LfxEmulate	Command	LFX EMULATE	Study	hardware	dbpro-reference	lightfx-hardware
 dbpro	Function_LfxGetDeviceDescription	Function	LFX GET DEVICE DESCRIPTION	Study	hardware	dbpro-reference	lightfx-hardware
 dbpro	Function_LfxGetDevices	Function	LFX GET DEVICES	Study	hardware	dbpro-reference	lightfx-hardware

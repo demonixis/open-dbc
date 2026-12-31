@@ -94,6 +94,9 @@ CLASSIC_ARITY_OVERRIDES = {
 CLASSIC_VARIADIC_ARITIES = {
     "CALL DLL": (2, 11), "DATA": (1, 99), "PRINT": (0, 99), "READ": (1, 99),
 }
+DBPRO_VARIADIC_ARITIES = {
+    "CALL DLL": (2, 12),
+}
 CLASSIC_PERMANENT_STUB_TYPED_SIGNATURES = {
     "Command_CallDll": {(2, 11, 0, "Void", "N,S,A,A,A,A,A,A,A,A,A")},
     "Function_CallDll": {(2, 11, 0, "Real", "N,S,A,A,A,A,A,A,A,A,A")},
@@ -441,6 +444,11 @@ def audit_dbpro_evidence(catalogue: dict[tuple[str, str], tuple]) -> None:
         require(profiles & 2, f"DBPro evidence is unavailable in DBPro profile: {name}")
         counts = {int(value) for value in row["accepted_counts"].split(",") if value}
         if row["kind"] in {"Command", "Function"} and counts:
+            if name in DBPRO_VARIADIC_ARITIES:
+                expected = DBPRO_VARIADIC_ARITIES[name]
+                require((entry[7], entry[8], entry[9]) == (expected[0], expected[1], 0),
+                        f"DBPro variadic signature differs for {row['name']}: catalogue={entry[7:10]}, expected={expected}")
+                continue
             accepted_mask = entry[9]
             accepted = ({count for count in range(64) if accepted_mask & (1 << count)} if accepted_mask else
                         set(range(entry[7], entry[8] + 1)))

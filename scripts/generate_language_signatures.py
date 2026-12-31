@@ -138,14 +138,19 @@ PROFILE_PARAMETER_SPECS = {
     ("Dbc", "SET NET CONNECTION"): "N,S",
     ("Dbc", "WRITE TO REGISTRY"): "S,S,N",
 
-    # The DBPro keyword files type every multiplayer string as a number; Multiplayer.rc takes strings.
+    # The DBPro keyword files type every multiplayer, registry and DLL string as a number; the SDK .rc tables take strings.
+    ("DbPro", "CALL DLL"): "N,S,A,A,A,A,A,A,A,A,A,A",
     ("DbPro", "CREATE NET GAME"): "S,S,N,N",
     ("DbPro", "CREATE NET PLAYER"): "S",
     ("DbPro", "DEFAULT NET GAME"): "S,S,N,N",
+    ("DbPro", "DLL CALL EXIST"): "N,S",
+    ("DbPro", "GET REGISTRY"): "S,S",
     ("DbPro", "JOIN NET GAME"): "N,S",
     ("DbPro", "LOAD ANIMATION"): "S,N",
+    ("DbPro", "LOAD DLL"): "S,N",
     ("DbPro", "SEND NET MESSAGE STRING"): "N,S",
     ("DbPro", "SET NET CONNECTION"): "N,S",
+    ("DbPro", "WRITE TO REGISTRY"): "S,S,N",
 }
 
 INTEGER_RETURNS = {

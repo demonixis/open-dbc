@@ -139,11 +139,26 @@ TEST_CASE("Referenced forms of the free DBPro release are catalogued and the oth
              {SymbolKind::Command, "PHY LOAD RIGID BODY DYNAMIC MESHES"},
              {SymbolKind::Command, "MAKE CLOTH"}})
         CHECK_MESSAGE(dbc::language::FindSymbol(LanguageProfile::DbPro, Kind, Name) == nullptr, Name);
-    // A Classic form the DBPro release also exports keeps its Classic behaviour.
+    // Classic forms exported by the DBPro release stay available in both profiles.
     const dbc::language::SymbolDescriptor& AlwaysActive =
         dbc::language::Symbol(dbc::language::SymbolId::Command_AlwaysActiveOff);
     CHECK(dbc::language::SupportFor(AlwaysActive, LanguageProfile::Dbc) == SupportStatus::Implemented);
-    CHECK(dbc::language::SupportFor(AlwaysActive, LanguageProfile::DbPro) == SupportStatus::Unsupported);
+    CHECK(dbc::language::SupportFor(AlwaysActive, LanguageProfile::DbPro) == SupportStatus::Implemented);
+    const dbc::language::SymbolDescriptor& Fastsync =
+        dbc::language::Symbol(dbc::language::SymbolId::Command_Fastsync);
+    CHECK(dbc::language::SupportFor(Fastsync, LanguageProfile::DbPro) == SupportStatus::Implemented);
+    for (const auto Kind : {SymbolKind::Command, SymbolKind::Function})
+    {
+        const dbc::language::SymbolDescriptor* CallDll =
+            dbc::language::FindSymbol(LanguageProfile::DbPro, Kind, "CALL DLL");
+        REQUIRE(CallDll != nullptr);
+        CHECK(dbc::language::SupportFor(*CallDll, LanguageProfile::DbPro) == SupportStatus::Implemented);
+        const auto Arity = dbc::language::ArityFor(*CallDll, LanguageProfile::DbPro);
+        REQUIRE(Arity);
+        CHECK(Arity->Accepts(2));
+        CHECK(Arity->Accepts(12));
+        CHECK_FALSE(Arity->Accepts(13));
+    }
 }
 
 TEST_CASE("Removed plugins are named by their prefixes and forms")

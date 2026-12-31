@@ -43,7 +43,7 @@ ctest --preset default
 <!-- BEGIN GENERATED COMPATIBILITY METRICS -->
 - BASIC execution goldens: **78**.
 - Full corpus expectations: **95** sources, including **89** that reach verified bytecode.
-- Observable implemented-overload contracts: **1987**.
+- Observable implemented-overload contracts: **2022**.
 <!-- END GENERATED COMPATIBILITY METRICS -->
 
 ## Documentation
