@@ -55,6 +55,7 @@ REQUIRED_LICENSES = (
     "VintageDreamsWaves-COPYRIGHT.txt",
     "TinySoundFont.txt",
     "litehtml.txt",
+    "openddlparser.txt",
 )
 
 

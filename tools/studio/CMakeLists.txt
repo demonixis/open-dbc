@@ -145,6 +145,7 @@ set(OPENDBC_THIRD_PARTY_LICENSES
     "${sdl3_ttf_SOURCE_DIR}/LICENSE.txt|SDL3_ttf.txt"
     "${sdl3_ttf_SOURCE_DIR}/external/freetype/docs/FTL.TXT|FreeType.txt"
     "${assimp_SOURCE_DIR}/LICENSE|Assimp.txt"
+    "${assimp_SOURCE_DIR}/contrib/openddlparser/LICENSE|openddlparser.txt"
     "${assimp_SOURCE_DIR}/contrib/rapidjson/license.txt|RapidJSON.txt"
     "${glm_SOURCE_DIR}/copying.txt|GLM.txt"
     "${spdlog_SOURCE_DIR}/LICENSE|spdlog.txt"

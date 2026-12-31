@@ -34,14 +34,23 @@ if(NOT IOS)
 endif()
 
 if(APPLE AND NOT IOS)
+    set(OPENDBC_RUNNER_ICON "${CMAKE_SOURCE_DIR}/resources/editor.icns")
+    set_source_files_properties("${OPENDBC_RUNNER_ICON}" PROPERTIES
+        MACOSX_PACKAGE_LOCATION Resources
+    )
+    target_sources(opendbc-runner PRIVATE "${OPENDBC_RUNNER_ICON}")
     # Exported games keep this Info.plist; the export replaces their name, identifier, version and icon.
     set(OPENDBC_MICROPHONE_USAGE "This game can record sound from the microphone.")
     configure_file("${CMAKE_SOURCE_DIR}/resources/macos/Info.plist.in"
         "${CMAKE_CURRENT_BINARY_DIR}/macos-Info.plist.in" @ONLY)
     set_target_properties(opendbc-runner PROPERTIES
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_BINARY_DIR}/macos-Info.plist.in"
+        MACOSX_BUNDLE_COPYRIGHT "Copyright (c) 2026 Yannick Comte"
         MACOSX_BUNDLE_BUNDLE_NAME "OpenDBC Runner"
         MACOSX_BUNDLE_GUI_IDENTIFIER "net.demonixis.opendbc.runner"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${OPENDBC_BUILD_NUMBER}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${OPENDBC_VERSION}"
+        MACOSX_BUNDLE_ICON_FILE "editor.icns"
     )
     # The Studio bundle that nests the runner cannot be signed around an unsigned bundle. The host manifest
     # below records the hash of the signed binary, so it stays outside the bundle and its resource seal.

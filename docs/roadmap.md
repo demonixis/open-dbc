@@ -200,12 +200,6 @@ DBPro's own BSP format, its drawing and collision are done ([bsp.md](bsp.md)).
 - [ ] Quake 3 maps from pk3 archives: zip reader, shaders, patches, CC0 test map.
 - [ ] Quake 1/2 maps with lightmaps, then `SET BSP MULTITEXTURING ON/OFF`.
 
-## Standalone runtime
-
-- [ ] Studio packaging with the runner: `Contents/Helpers/opendbc-runner.app` inside
-  the macOS bundle, signed inside out; sibling executables in a shared folder on
-  Windows and Linux.
-
 ## Exports
 
 Exports build signed packages from the Build window ([usage.md](usage.md#export)).

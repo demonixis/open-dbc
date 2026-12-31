@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 - unreleased
+## 0.5.0 - 2026-12-31
 
 First public release.
 
@@ -14,7 +14,11 @@ First public release.
 - New projects default to DBPro, and the Scene view edits DBPro projects only;
   levels written for Classic are BASIC and keep running.
 - Exports to macOS (Apple silicon), Windows, Linux, Android and iOS with
-  `opendbc-runner`.
+  `opendbc-runner`. Desktop release archives bundle the desktop `opendbc-runner`
+  only; iOS and Android export hosts are built separately from source.
+- Windows releases support both native MSVC (`windows-release` preset, with
+  vendored DXC for `Build → Compile HLSL Effect…`) and `llvm-mingw`
+  cross-compilation (`windows-cross` / `windows-cross-arm64`, without DXC).
 - Multiplayer over ENet in Classic and DBPro, native plugins through `LOAD DLL`, DBPro BSP
   worlds, animations in Classic and DBPro, and DBPro desktop VR through OpenXR.
 - Physics on Jolt through the DBPro ODE forms, stepped at a fixed rate: boxes, spheres,
