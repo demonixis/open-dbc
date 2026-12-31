@@ -640,6 +640,19 @@ namespace dbc::studio::swiftui
                 Folders.push_back(Canonical);
         }
 
+        constexpr NSURLBookmarkCreationOptions KBookmarkCreateOptions =
+#if TARGET_OS_OSX
+            NSURLBookmarkCreationWithSecurityScope;
+#else
+            0;
+#endif
+        constexpr NSURLBookmarkResolutionOptions KBookmarkResolveOptions =
+#if TARGET_OS_OSX
+            NSURLBookmarkResolutionWithSecurityScope;
+#else
+            0;
+#endif
+
         // Takes back, at launch, the access each picked folder granted.
         void RestorePickedFolders()
         {
@@ -650,7 +663,7 @@ namespace dbc::studio::swiftui
                     continue;
                 BOOL Stale = NO;
                 NSURL* Url = [NSURL URLByResolvingBookmarkData:Entry
-                                                       options:0
+                                                       options:KBookmarkResolveOptions
                                                  relativeToURL:nil
                                            bookmarkDataIsStale:&Stale
                                                          error:nil];
@@ -1242,7 +1255,10 @@ namespace dbc::studio::swiftui
     const std::filesystem::path Folder = PathFromNs(url.path);
     GrantFolder(Folder);
 
-    NSData* Bookmark = [url bookmarkDataWithOptions:0 includingResourceValuesForKeys:nil relativeToURL:nil error:nil];
+    NSData* Bookmark = [url bookmarkDataWithOptions:KBookmarkCreateOptions
+                     includingResourceValuesForKeys:nil
+                                      relativeToURL:nil
+                                              error:nil];
     if (Bookmark != nil)
     {
         NSUserDefaults* Defaults = NSUserDefaults.standardUserDefaults;
@@ -1250,12 +1266,13 @@ namespace dbc::studio::swiftui
         for (id Entry in [Defaults arrayForKey:KPickedFolders])
         {
             // The same folder picked again replaces its older entry.
-            NSURL* Other = [Entry isKindOfClass:NSData.class] ? [NSURL URLByResolvingBookmarkData:Entry
-                                                                                           options:0
-                                                                                     relativeToURL:nil
-                                                                               bookmarkDataIsStale:nil
-                                                                                             error:nil]
-                                                              : nil;
+            NSURL* Other = [Entry isKindOfClass:NSData.class]
+                               ? [NSURL URLByResolvingBookmarkData:Entry
+                                                           options:KBookmarkResolveOptions
+                                                     relativeToURL:nil
+                                               bookmarkDataIsStale:nil
+                                                             error:nil]
+                               : nil;
             if (Other != nil && ![Other.path isEqualToString:url.path])
                 [Saved addObject:Entry];
         }

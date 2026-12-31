@@ -107,6 +107,25 @@
       }
     },
     {
+      "name": "macos-mas",
+      "displayName": "macOS Mac App Store / TestFlight app, Xcode project",
+      "generator": "Xcode",
+      "binaryDir": "${sourceDir}/build/macos-mas",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "OPENDBC_MAC_APP_STORE": "ON",
+        "BUILD_TESTS": "OFF",
+        "SDL_VULKAN": "OFF",
+        "SDL_GPU_OPENXR": "OFF",
+        "SDLSHADERCROSS_DXC": "OFF"
+      }
+    },
+    {
       "name": "ios",
       "displayName": "iOS device app",
       "generator": "Xcode",

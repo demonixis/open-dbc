@@ -11,6 +11,7 @@
 
 namespace dbc::studio
 {
+#if !defined(OPENDBC_SANDBOXED)
     namespace
     {
         // Enough context to diagnose a failed Gradle or notarytool run without flooding the error text.
@@ -88,6 +89,7 @@ namespace dbc::studio
             }
         };
     } // namespace
+#endif
 
     namespace toolchain
     {
@@ -101,6 +103,13 @@ namespace dbc::studio
                 return Result;
             }
             const std::string& Tool = Request.Arguments.front();
+#if defined(OPENDBC_SANDBOXED)
+            (void)Sink;
+            (void)Cancel;
+            (void)CaptureOutput;
+            Result.Error = TrFmt("Cannot start '{0}': {1}", {Tool, "sandboxed"});
+            return Result;
+#else
             std::vector<const char*> Values;
             Values.reserve(Request.Arguments.size() + 1);
             for (const std::string& Argument : Request.Arguments)
@@ -224,6 +233,7 @@ namespace dbc::studio
                     TrFmt("Command failed ({0}): {1}{2}", {std::to_string(Result.ExitCode), Tool, Lines.Tail()});
             }
             return Result;
+#endif
         }
     } // namespace toolchain
 

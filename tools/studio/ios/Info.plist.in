@@ -75,5 +75,9 @@
          compliance question once instead of on every TestFlight upload. -->
     <key>ITSAppUsesNonExemptEncryption</key>
     <false/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Programs run from OpenDBC can discover and host local network multiplayer games.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Programs run from OpenDBC can record sound from the microphone.</string>
 </dict>
 </plist>

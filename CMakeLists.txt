@@ -75,12 +75,13 @@ include(cmake/runtime_fingerprint.cmake)
 message(STATUS "open-dbc version ${OPENDBC_VERSION} build ${OPENDBC_BUILD_NUMBER}")
 
 # --- Bundle identity -------------------------------------------------------
-# The App Store product (iOS / iPadOS / visionOS / Mac Catalyst).
+# The App Store product (iOS / iPadOS / visionOS / Mac App Store).
 set(OPENDBC_BUNDLE_ID "net.demonixis.opendbc" CACHE STRING "Bundle identifier of the sandboxed app")
 # The full desktop build is a different product with different capabilities, so
-# it gets its own id and can sit next to the Catalyst one on the same Mac.
+# it gets its own id and can sit next to the App Store one on the same Mac.
 set(OPENDBC_DESKTOP_BUNDLE_ID "net.demonixis.opendbc.desktop" CACHE STRING "Bundle identifier of the full desktop app")
 set(OPENDBC_SWIFTUI_BUNDLE_ID "${OPENDBC_BUNDLE_ID}.swiftui" CACHE STRING "Bundle identifier of the SwiftUI Studio")
+option(OPENDBC_MAC_APP_STORE "Build the sandboxed Mac App Store / TestFlight macOS edition" OFF)
 # Left empty on purpose: set it per machine, e.g. in CMakeUserPresets.json.
 set(OPENDBC_IOS_TEAM_ID "" CACHE STRING "Apple Developer team ID used to sign")
 # The iOS presets build unsigned, which a device refuses: with a team, the apps are signed.
@@ -170,6 +171,20 @@ if(ANDROID OR IOS)
     add_compile_definitions(DBC_MOBILE=1)
 endif()
 
+if(APPLE AND NOT IOS AND OPENDBC_MAC_APP_STORE)
+    set(OPENDBC_MACOS_MAS TRUE)
+    set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(CMAKE_DEBUG_POSTFIX "" CACHE STRING "" FORCE)
+else()
+    set(OPENDBC_MACOS_MAS FALSE)
+endif()
+
+if(ANDROID OR IOS OR OPENDBC_MACOS_MAS)
+    set(OPENDBC_SANDBOXED TRUE)
+else()
+    set(OPENDBC_SANDBOXED FALSE)
+endif()
+
 # The Xcode generator makes a scheme per target, and FetchContent brings in
 # dozens. Only our own targets opt back in.
 set(CMAKE_XCODE_GENERATE_SCHEME OFF)
@@ -209,11 +224,19 @@ set(SDL_DUMMYVIDEO   OFF CACHE BOOL "" FORCE)
 set(SDL_OFFSCREEN    OFF CACHE BOOL "" FORCE)
 set(SDL_VIRTUAL_JOYSTICK ON CACHE BOOL "" FORCE)
 set(SDL_WEBGPU OFF CACHE BOOL "" FORCE)
-if(IOS)
+if(IOS OR OPENDBC_MACOS_MAS)
+    set(SDL_VULKAN OFF CACHE BOOL "" FORCE)
     set(SDL_GPU_OPENXR OFF CACHE BOOL "" FORCE)
 else()
     set(SDL_VULKAN ON CACHE BOOL "" FORCE)
     set(SDL_GPU_OPENXR ON CACHE BOOL "" FORCE)
+endif()
+if(OPENDBC_SANDBOXED)
+    set(SDL_PROCESS OFF CACHE BOOL "" FORCE)
+    # SDL3 selects SDL_posixprocess.c whenever HAVE_POSIX_SPAWN succeeds (regardless of SDL_PROCESS),
+    # and SDL_dynapi.c keeps it referenced. Pre-seeding HAVE_POSIX_SPAWN empty forces SDL_dummyprocess.c
+    # so sandboxed Apple binaries import zero fork/posix_spawn symbols.
+    set(HAVE_POSIX_SPAWN "" CACHE INTERNAL "Disable POSIX process spawning in sandboxed builds" FORCE)
 endif()
 
 opendbc_fetch_dependency(SDL3
@@ -248,7 +271,7 @@ function(opendbc_configure_openxr)
     endif()
     set(OPENDBC_OPENXR_SOURCE_DIR "${opendbc_openxr_SOURCE_DIR}" PARENT_SCOPE)
 endfunction()
-if(NOT ANDROID AND NOT IOS)
+if(NOT ANDROID AND NOT IOS AND NOT OPENDBC_MACOS_MAS)
     opendbc_configure_openxr()
 endif()
 
@@ -491,8 +514,8 @@ opendbc_fetch_dependency(JoltPhysics
 )
 FetchContent_MakeAvailable(JoltPhysics)
 
-if(APPLE OR (NOT ANDROID AND NOT IOS))
-    if(ANDROID OR IOS OR MINGW)
+if(NOT ANDROID AND NOT IOS AND NOT OPENDBC_MACOS_MAS)
+    if(MINGW)
         # DirectXShaderCompiler's Windows implementation requires MSVC + ATL (<atlbase.h>)
         # and does not compile from source under MinGW.
         set(SDLSHADERCROSS_DXC OFF CACHE BOOL "" FORCE)
@@ -616,13 +639,15 @@ function(opendbc_deploy_resources target)
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:openxr_loader>"
                     "${resource_dir}/${opendbc_loader_name}" VERBATIM)
     endif()
-    add_custom_command(TARGET ${target} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${resource_dir}/shaders"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                ${OPENDBC_SHADER_OUTPUTS} "${resource_dir}/shaders"
-        COMMENT "Deploy OpenDBC resources for ${target}"
-        VERBATIM
-    )
+    if(NOT IOS AND NOT OPENDBC_MACOS_MAS)
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${resource_dir}/shaders"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    ${OPENDBC_SHADER_OUTPUTS} "${resource_dir}/shaders"
+            COMMENT "Deploy OpenDBC resources for ${target}"
+            VERBATIM
+        )
+    endif()
 endfunction()
 
 # Every OpenDBC target is warning-clean under the same flags; third-party code
@@ -711,9 +736,11 @@ add_subdirectory(src/vm)
 add_subdirectory(src/engine)
 add_subdirectory(src/interpreter)
 
-# The Studio is the product on every platform; mobile builds use its sandboxed
+# The Studio is the product on every platform; sandboxed builds use its sandboxed
 # configuration selected in tools/studio/src/core/platform.hpp.
-add_subdirectory(tools/runner)
+if(NOT OPENDBC_MACOS_MAS)
+    add_subdirectory(tools/runner)
+endif()
 add_subdirectory(tools/studio)
 if(OPENDBC_VERIFY_CANONICAL_SHADERS)
     add_subdirectory(tools/shaderc)

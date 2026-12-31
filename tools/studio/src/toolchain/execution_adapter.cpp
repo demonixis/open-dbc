@@ -12,6 +12,8 @@
 #include "interpreter/execution_service.hpp"
 
 #if defined(DBC_STUDIO_SANDBOXED)
+#include "core/paths.hpp"
+#include "core/platform.hpp"
 #include "engine/systems/core_system.hpp"
 #include "engine/systems/debug_system.hpp"
 #include "engine/systems/engine_kernel.hpp"
@@ -262,6 +264,13 @@ namespace dbc::studio
             return WindowLent_;
         }
 
+        SDL_WindowID ExecutionAdapter::RuntimeWindowId() const
+        {
+            if (!IsRunning() || !Kernel_ || !Kernel_->Core().Window())
+                return 0;
+            return SDL_GetWindowID(Kernel_->Core().Window());
+        }
+
         bool ExecutionAdapter::Run(RunDocument Document, const RunOptions& Options)
         {
             if (IsRunning() || Document.LogicalPath.empty())
@@ -274,8 +283,18 @@ namespace dbc::studio
             }
             StopRequested_ = false;
 
-            const std::filesystem::path LogDirectory =
-                RootLogicalPath_.parent_path().empty() ? dbc::PathFromUtf8(".") : RootLogicalPath_.parent_path();
+            std::filesystem::path LogDirectory = core::paths::PrefDir() / "logs";
+            std::error_code LogDirError;
+            std::filesystem::create_directories(LogDirectory, LogDirError);
+            if (LogDirError || LogDirectory.empty())
+            {
+                LogDirectory = core::paths::PrefDir();
+            }
+            if (LogDirectory.empty())
+            {
+                LogDirectory =
+                    RootLogicalPath_.parent_path().empty() ? dbc::PathFromUtf8(".") : RootLogicalPath_.parent_path();
+            }
             dbc::log::Init(Options.LogLevel, dbc::PathToUtf8(LogDirectory));
 
             const dbc::interpreter::ProjectStartup Startup =
@@ -325,7 +344,10 @@ namespace dbc::studio
                 ShutdownRuntime();
                 return false;
             }
-            Kernel_->Core().HideMouse();
+            if constexpr (core::platform::SharesHostWindowForRun())
+            {
+                Kernel_->Core().HideMouse();
+            }
             if (Options.VirtualPadStick)
                 Kernel_->Input().SetVirtualPadStyle(dbc::PadStyle::Stick);
             if (Options.DebugOverlay)
@@ -489,6 +511,11 @@ namespace dbc::studio
         bool ExecutionAdapter::OwnsWindow() const
         {
             return false;
+        }
+
+        SDL_WindowID ExecutionAdapter::RuntimeWindowId() const
+        {
+            return 0;
         }
 
         bool ExecutionAdapter::Run(RunDocument Document, const RunOptions& Options)

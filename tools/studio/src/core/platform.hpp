@@ -4,21 +4,21 @@ namespace dbc::studio
 {
     namespace core
     {
-        // Platform capabilities of the single OpenDBC product. Sandboxed targets
-        // use app-owned storage and in-app browsing.
+        // Platform capabilities of the single OpenDBC product. App Sandbox restrictions
+        // (no child processes, no artifact export, container/Powerbox storage) are kept
+        // orthogonal from mobile touch UX so the Mac App Store edition stays a native
+        // desktop Studio.
         namespace platform
         {
             constexpr bool IsSandboxed()
             {
-#if defined(DBC_STUDIO_SANDBOXED)
+#if defined(DBC_STUDIO_SANDBOXED) || defined(OPENDBC_SANDBOXED)
                 return true;
 #else
                 return false;
 #endif
             }
 
-            // Covers iOS, iPadOS, visionOS ("Designed for iPad") and Mac Catalyst:
-            // they are one target and behave the same as far as the studio cares.
             constexpr bool IsIos()
             {
 #if defined(DBC_STUDIO_IOS)
@@ -37,15 +37,34 @@ namespace dbc::studio
 #endif
             }
 
-            // SDL_dialog has cocoa, windows, unix and android backends, but nothing
-            // for UIKit. On iOS and Catalyst the file tree is browsed in-app.
-            constexpr bool HasNativeFileDialog()
+            constexpr bool IsMacAppStore()
             {
-                return !IsSandboxed();
+#if defined(OPENDBC_MAC_APP_STORE)
+                return true;
+#else
+                return false;
+#endif
             }
 
-            // A sandboxed build has no notion of "a folder anywhere on disk": the
-            // workspace is a fixed set of storage roots the app owns.
+            constexpr bool IsMobile()
+            {
+                return IsIos() || IsAndroid();
+            }
+
+            constexpr bool UsesTouchUi()
+            {
+                return IsMobile();
+            }
+
+            // SDL_dialog has Cocoa, Windows, Unix and Android backends, but nothing for UIKit.
+            // Native macOS App Store uses NSOpenPanel / NSSavePanel (Powerbox) via SDL_dialog.
+            constexpr bool HasNativeFileDialog()
+            {
+                return !IsMobile();
+            }
+
+            // A sandboxed build has no freeform access to "/" on disk: storage comes from
+            // container roots and (on macOS MAS) Powerbox-selected folders with bookmarks.
             constexpr bool HasFreeformFileSystem()
             {
                 return !IsSandboxed();
@@ -56,10 +75,23 @@ namespace dbc::studio
                 return !IsSandboxed();
             }
 
-            // Touch-sized hit targets and a bigger default font.
+            constexpr bool UsesInProcessExecution()
+            {
+                return IsSandboxed();
+            }
+
+            // Mobile targets have a single full-screen window and lend it to in-process runs.
+            // Sandboxed macOS runs in-process programs in a separate desktop window so the Studio
+            // and its Stop button stay visible.
+            constexpr bool SharesHostWindowForRun()
+            {
+                return IsMobile();
+            }
+
+            // Touch-sized hit targets and a bigger default font on mobile only.
             constexpr float UiScaleHint()
             {
-                return IsSandboxed() ? 1.6f : 1.0f;
+                return UsesTouchUi() ? 1.6f : 1.0f;
             }
         } // namespace platform
     } // namespace core

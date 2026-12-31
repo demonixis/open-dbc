@@ -98,6 +98,8 @@ namespace dbc::studio
             void SetHostWindow(SDL_Window* Window, std::function<bool()> Lend, std::function<bool()> Reclaim);
             // True while the program has the Studio's window, which the Studio must then not draw into.
             bool OwnsWindow() const;
+            // Window ID of an in-process runtime running in its own desktop window (0 otherwise).
+            SDL_WindowID RuntimeWindowId() const;
 
             bool IsRunning() const;
             bool IsVrEnabled() const;

@@ -11,10 +11,16 @@
 #include <SDL3/SDL_main.h>
 
 #include "app.hpp"
+#include "core/launch_args.hpp"
+#include "core/platform.hpp"
 #include "core/settings.hpp"
 #include "interpreter/command_line.hpp"
 #include "toolchain/artifact_export_service.hpp"
 #include "toolchain/export_readiness.hpp"
+
+#ifndef OPENDBC_BUNDLE_ID_STRING
+#define OPENDBC_BUNDLE_ID_STRING "net.demonixis.opendbc"
+#endif
 
 namespace dbc::studio
 {
@@ -28,7 +34,7 @@ namespace dbc::studio
 
         int LaunchStudio(const dbc::interpreter::CommandLine& Command)
         {
-            SDL_SetAppMetadata("OpenDBC", OPENDBC_VERSION_STRING, "net.demonixis.opendbc");
+            SDL_SetAppMetadata("OpenDBC", OPENDBC_VERSION_STRING, OPENDBC_BUNDLE_ID_STRING);
 
             App Studio;
             if (!Studio.Initialize(Command.Path ? dbc::PathToUtf8(*Command.Path) : std::string(),
@@ -46,6 +52,12 @@ namespace dbc::studio
         int ExportArtifact(const dbc::interpreter::CommandLine& Command,
                            const dbc::interpreter::ResolvedProject& Project)
         {
+            if constexpr (!core::platform::CanExportArtifacts())
+            {
+                (void)Command;
+                (void)Project;
+                return static_cast<int>(dbc::interpreter::CommandLineExitCode::Target);
+            }
             core::ProjectSettings Settings = core::ProjectSettings::Load(Project.ProjectRoot);
             if (!Settings.LoadError.empty())
                 return 1;
@@ -91,10 +103,12 @@ using namespace dbc::studio;
 
 int main(int Argc, char* Argv[])
 {
-    std::vector<std::string_view> Arguments;
-    Arguments.reserve(Argc > 1 ? static_cast<std::size_t>(Argc - 1) : 0);
+    std::vector<std::string_view> RawArguments;
+    RawArguments.reserve(Argc > 1 ? static_cast<std::size_t>(Argc - 1) : 0);
     for (int Index = 1; Index < Argc; ++Index)
-        Arguments.emplace_back(Argv[Index]);
+        RawArguments.emplace_back(Argv[Index]);
+    const std::vector<std::string_view> Arguments =
+        core::FilterAppleLaunchArguments(std::span<const std::string_view>(RawArguments));
 
     dbc::interpreter::CommandLineEnvironment Environment;
     Environment.StandardOutput = [](std::string_view Text) { Write(stdout, Text); };

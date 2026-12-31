@@ -1,4 +1,6 @@
 #include "file_dialog.hpp"
+#include "path_utf8.hpp"
+#include "security_bookmarks.hpp"
 
 namespace dbc::studio
 {
@@ -16,6 +18,8 @@ namespace dbc::studio
             if (Filelist != nullptr && Filelist[0] != nullptr)
             {
                 Self->Result_ = std::string(Filelist[0]);
+                // Persist a security-scoped bookmark while the Powerbox grant is active.
+                RememberSecurityScopedPath(dbc::PathFromUtf8(*Self->Result_));
             }
         }
 

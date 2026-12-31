@@ -63,11 +63,16 @@ namespace dbc::studio
             // True when the studio may write to this path.
             bool IsWritable(const std::filesystem::path& Path) const;
 
+            // Records a user-picked folder (e.g. via NSOpenPanel or restored security-scoped
+            // bookmark) as writable in sandboxed desktop builds.
+            void GrantFolder(const std::filesystem::path& Folder);
+
           private:
             void AddLocation(Location LocationValue);
 
             std::vector<Location> Locations_;
             std::filesystem::path ImportRoot_;
+            std::vector<std::filesystem::path> GrantedFolders_;
         };
     } // namespace core
 

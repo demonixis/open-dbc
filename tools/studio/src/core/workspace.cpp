@@ -71,6 +71,7 @@ namespace dbc::studio
         void Workspace::Initialize()
         {
             Locations_.clear();
+            GrantedFolders_.clear();
 
 #if defined(SDL_PLATFORM_ANDROID)
             {
@@ -146,7 +147,37 @@ namespace dbc::studio
         bool Workspace::IsWritable(const fs::path& Path) const
         {
             const Location* LocationValue = LocationOf(Path);
-            return (LocationValue != nullptr) && LocationValue->Writable;
+            if (LocationValue != nullptr)
+            {
+                return LocationValue->Writable;
+            }
+            for (const fs::path& Granted : GrantedFolders_)
+            {
+                if (IsUnder(Path, Granted))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void Workspace::GrantFolder(const fs::path& Folder)
+        {
+            if (Folder.empty())
+            {
+                return;
+            }
+            std::error_code Ec;
+            const fs::path Canonical = fs::weakly_canonical(Folder, Ec);
+            const fs::path& Resolved = Canonical.empty() ? Folder : Canonical;
+            for (const fs::path& Existing : GrantedFolders_)
+            {
+                if (Existing == Resolved)
+                {
+                    return;
+                }
+            }
+            GrantedFolders_.push_back(Resolved);
         }
     } // namespace core
 

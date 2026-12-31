@@ -18,9 +18,11 @@
 #include "core/bundled_resources.hpp"
 #include "core/i18n.hpp"
 #include "core/locales.hpp"
+#include "core/macos_app_menu.hpp"
 #include "core/paths.hpp"
 #include "core/safe_area.hpp"
 #include "core/screen_keyboard.hpp"
+#include "core/security_bookmarks.hpp"
 #include "core/stop_button.hpp"
 #include "interpreter/atomic_file.hpp"
 #include "scene/scene_capture.hpp"
@@ -79,6 +81,72 @@ namespace dbc::studio
             SDL_DestroyProperties(Properties);
         }
 
+        constexpr const char* MenuShortcut(const char* DesktopShortcut, const char* MacShortcut)
+        {
+#if defined(__APPLE__)
+            (void)DesktopShortcut;
+            return MacShortcut;
+#else
+            (void)MacShortcut;
+            return DesktopShortcut;
+#endif
+        }
+
+        std::string PlatformShortcutText(const char* Translated)
+        {
+            std::string Text = Translated != nullptr ? Translated : "";
+#if defined(__APPLE__)
+            constexpr std::string_view From = "Ctrl+";
+            constexpr std::string_view To = "Cmd+";
+            std::size_t Pos = 0;
+            while ((Pos = Text.find(From, Pos)) != std::string::npos)
+            {
+                Text.replace(Pos, From.size(), To);
+                Pos += To.size();
+            }
+#endif
+            return Text;
+        }
+
+        SDL_WindowID EventWindowId(const SDL_Event& Event)
+        {
+            switch (Event.type)
+            {
+                case SDL_EVENT_WINDOW_SHOWN:
+                case SDL_EVENT_WINDOW_HIDDEN:
+                case SDL_EVENT_WINDOW_EXPOSED:
+                case SDL_EVENT_WINDOW_MOVED:
+                case SDL_EVENT_WINDOW_RESIZED:
+                case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+                case SDL_EVENT_WINDOW_MINIMIZED:
+                case SDL_EVENT_WINDOW_MAXIMIZED:
+                case SDL_EVENT_WINDOW_RESTORED:
+                case SDL_EVENT_WINDOW_MOUSE_ENTER:
+                case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+                case SDL_EVENT_WINDOW_FOCUS_GAINED:
+                case SDL_EVENT_WINDOW_FOCUS_LOST:
+                case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+                case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+                    return Event.window.windowID;
+                case SDL_EVENT_KEY_DOWN:
+                case SDL_EVENT_KEY_UP:
+                    return Event.key.windowID;
+                case SDL_EVENT_TEXT_EDITING:
+                    return Event.edit.windowID;
+                case SDL_EVENT_TEXT_INPUT:
+                    return Event.text.windowID;
+                case SDL_EVENT_MOUSE_MOTION:
+                    return Event.motion.windowID;
+                case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                case SDL_EVENT_MOUSE_BUTTON_UP:
+                    return Event.button.windowID;
+                case SDL_EVENT_MOUSE_WHEEL:
+                    return Event.wheel.windowID;
+                default:
+                    return 0;
+            }
+        }
+
         // Toolbar buttons are drawn as vector shapes on a 16-unit grid, so they stay
         // sharp at any DPI without an icon font or texture.
         bool ToolbarButton(const char* Id, ToolIcon Icon, bool Enabled, const char* Tooltip)
@@ -88,7 +156,7 @@ namespace dbc::studio
             const bool Pressed = ImGui::InvisibleButton(Id, ImVec2(Size, Size));
             ImGui::EndDisabled();
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip("%s", Tr(Tooltip));
+                ImGui::SetTooltip("%s", PlatformShortcutText(Tr(Tooltip)).c_str());
 
             const ImVec2 Min = ImGui::GetItemRectMin();
             ImDrawList* Draw = ImGui::GetWindowDrawList();
@@ -143,7 +211,7 @@ namespace dbc::studio
         // bar adds little to them there.
         float BarMargin()
         {
-            return ImGui::GetStyle().FramePadding.y * (core::platform::IsSandboxed() ? 0.25f : 1.0f);
+            return ImGui::GetStyle().FramePadding.y * (core::platform::UsesTouchUi() ? 0.25f : 1.0f);
         }
 
         // Height of the toolbar and status bar: one frame-height row plus its margins.
@@ -157,7 +225,7 @@ namespace dbc::studio
         float BarGap()
         {
             const ImGuiStyle& Style = ImGui::GetStyle();
-            return core::platform::IsSandboxed() ? Style.ItemSpacing.y * 0.2f : Style.ItemSpacing.y;
+            return core::platform::UsesTouchUi() ? Style.ItemSpacing.y * 0.2f : Style.ItemSpacing.y;
         }
 
         // A status bar is read more than touched: its frames keep the height they have with a mouse.
@@ -166,7 +234,7 @@ namespace dbc::studio
             const ImGuiStyle& Style = ImGui::GetStyle();
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
                                 ImVec2(Style.FramePadding.x,
-                                       Style.FramePadding.y * (core::platform::IsSandboxed() ? 0.45f : 1.0f)));
+                                       Style.FramePadding.y * (core::platform::UsesTouchUi() ? 0.45f : 1.0f)));
         }
 
         void ToolbarSeparator()
@@ -189,7 +257,7 @@ namespace dbc::studio
             ImGui::PopStyleColor();
             ImGui::EndDisabled();
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                ImGui::SetTooltip("%s", Tr(Tooltip));
+                ImGui::SetTooltip("%s", PlatformShortcutText(Tr(Tooltip)).c_str());
             return Pressed && Enabled && !Active;
         }
 
@@ -257,7 +325,7 @@ namespace dbc::studio
         }
 
         // Opens the folder holding Path in Finder, Explorer or the desktop's file manager.
-        void RevealInFileManager(const std::filesystem::path& Path)
+        [[maybe_unused]] void RevealInFileManager(const std::filesystem::path& Path)
         {
             const auto Folder = std::filesystem::absolute(Path).parent_path();
             if (!SDL_OpenURL(LocalFileUrl(Folder).c_str()))
@@ -275,6 +343,8 @@ namespace dbc::studio
         }
 
         SdlInitialized_ = true;
+        core::InstallMacOsAppMenu(
+            {[this] { ShowAbout_ = true; }, [this] { ShowEditorSettings_ = true; }, [this] { RequestQuit(); }});
         if (std::string ResourceError; !core::PrepareBundledResources(ResourceError))
             DBC_LOG_ERROR("Bundled resources: {}", ResourceError);
         Scale_ = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
@@ -338,6 +408,12 @@ namespace dbc::studio
         Status_ = Tr("Ready");
 
         Workspace_.Initialize();
+        for (const std::filesystem::path& Granted : core::RestoreSecurityScopedBookmarks())
+        {
+            std::error_code BookmarkError;
+            const bool IsDirectory = std::filesystem::is_directory(Granted, BookmarkError);
+            Workspace_.GrantFolder(IsDirectory ? Granted : Granted.parent_path());
+        }
 
         RunOptions_.LogLevel = Settings_.LogLevel;
         RunOptions_.DebugOverlay = Settings_.DebugOverlay;
@@ -345,7 +421,7 @@ namespace dbc::studio
         Scene_.SetEditorSettings(Settings_.Editor);
         Theme::CodeFontZoom = Settings_.Editor.TextZoom;
         ApplyInterfaceScale();
-        if constexpr (core::platform::IsSandboxed())
+        if constexpr (core::platform::UsesTouchUi())
             SDL_SetWindowFullscreen(Window_, Settings_.FullScreen);
 
         IconGenerator_.SetLogHandler([this](const std::string& Message) { Output_.Append(Message); });
@@ -384,7 +460,10 @@ namespace dbc::studio
         };
 
         Execution_.SetHandlers(OnLine, OnFinish);
-        Execution_.SetHostWindow(Window_, [this] { return LendWindow(); }, [this] { return ReclaimWindow(); });
+        if constexpr (core::platform::SharesHostWindowForRun())
+        {
+            Execution_.SetHostWindow(Window_, [this] { return LendWindow(); }, [this] { return ReclaimWindow(); });
+        }
         Problems_.SetOnSelect(
             [this](const std::filesystem::path& Path, std::uint32_t Line)
             {
@@ -556,7 +635,7 @@ namespace dbc::studio
             return false;
         }
         ImguiPlatformInitialized_ = true;
-        if constexpr (core::platform::IsSandboxed())
+        if constexpr (core::platform::UsesTouchUi())
         {
             // The backend opens the on-screen keyboard with the system's defaults, which correct and
             // capitalize prose. Opening it first, for code, leaves the backend nothing to start.
@@ -791,9 +870,23 @@ namespace dbc::studio
     void App::PollEvents()
     {
         Execution_.BeginEventFrame();
+        const SDL_WindowID StudioWindowId = Window_ != nullptr ? SDL_GetWindowID(Window_) : 0;
         SDL_Event Event;
         while (SDL_PollEvent(&Event))
         {
+            const SDL_WindowID RuntimeWindowId = Execution_.RuntimeWindowId();
+            const bool SeparateRuntimeWindow =
+                Execution_.IsRunning() && !Execution_.OwnsWindow() && RuntimeWindowId != 0;
+            const SDL_WindowID TargetWindow = EventWindowId(Event);
+            const bool ForRuntimeWindow = SeparateRuntimeWindow && TargetWindow == RuntimeWindowId;
+            const bool ForStudioWindow = TargetWindow != 0 && TargetWindow == StudioWindowId;
+
+            if (SeparateRuntimeWindow && Event.type == SDL_EVENT_WINDOW_FOCUS_GAINED && ForStudioWindow)
+            {
+                // Keep the pointer visible when the user clicks back to the Studio (e.g. Stop button).
+                SDL_ShowCursor();
+            }
+
             if (Execution_.OwnsWindow())
             {
                 // The program covers the Studio and its Stop button: three fingers down end it.
@@ -803,19 +896,22 @@ namespace dbc::studio
                 if (Fingers >= 3)
                     StopRun();
             }
-            else if (!HandleTextZoom(Event) && (Mode_ != Mode::Scene || !Scene_.HandleEvent(Event)) &&
-                     !HandleTouch(Event))
+            else if (!ForRuntimeWindow && !HandleTextZoom(Event) &&
+                     (Mode_ != Mode::Scene || !Scene_.HandleEvent(Event)) && !HandleTouch(Event))
             {
                 ImGui_ImplSDL3_ProcessEvent(&Event);
             }
-            Execution_.HandleEvent(Event);
+            if (!SeparateRuntimeWindow || !ForStudioWindow)
+            {
+                Execution_.HandleEvent(Event);
+            }
 
             if (Event.type == SDL_EVENT_QUIT)
             {
                 RequestQuit();
             }
             else if (Event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
-                     Event.window.windowID == SDL_GetWindowID(Window_))
+                     Event.window.windowID == StudioWindowId)
             {
                 RequestQuit();
             }
@@ -837,7 +933,7 @@ namespace dbc::studio
             }
         }
 
-        if constexpr (core::platform::IsSandboxed())
+        if constexpr (core::platform::UsesTouchUi())
         {
             if (core::TakeStopRequest())
                 StopRun();
@@ -876,7 +972,7 @@ namespace dbc::studio
 
     bool App::HandleTouch(const SDL_Event& Event)
     {
-        if constexpr (!core::platform::IsSandboxed())
+        if constexpr (!core::platform::UsesTouchUi())
             return false;
         // SDL also reports a finger as a mouse; the gesture below is what the interface gets instead.
         if ((Event.type == SDL_EVENT_MOUSE_MOTION && Event.motion.which == SDL_TOUCH_MOUSEID) ||
@@ -1158,6 +1254,7 @@ namespace dbc::studio
                                  return;
                              // Loading a project is Open Project's job: here a .dbpro is a text to read.
                              const std::filesystem::path File = dbc::PathFromUtf8(Path);
+                             Workspace_.GrantFolder(File.parent_path());
                              if (dbc::language::IsDbProProject(File))
                                  OpenInEditor(File);
                              else
@@ -1172,7 +1269,11 @@ namespace dbc::studio
                          [this](const std::string& Path)
                          {
                              if (!Path.empty())
-                                 OpenProject(dbc::PathFromUtf8(Path));
+                             {
+                                 const std::filesystem::path File = dbc::PathFromUtf8(Path);
+                                 Workspace_.GrantFolder(File.parent_path());
+                                 OpenProject(File);
+                             }
                          });
     }
 
@@ -1183,7 +1284,11 @@ namespace dbc::studio
                            [this](const std::string& Path)
                            {
                                if (!Path.empty())
-                                   OpenProjectFolder(dbc::PathFromUtf8(Path));
+                               {
+                                   const std::filesystem::path Folder = dbc::PathFromUtf8(Path);
+                                   Workspace_.GrantFolder(Folder);
+                                   OpenProjectFolder(Folder);
+                               }
                            });
     }
 
@@ -1878,6 +1983,23 @@ namespace dbc::studio
                                    });
             }
         }
+        else if constexpr (core::platform::HasNativeFileDialog())
+        {
+            ImGui::TextDisabled("%s", TrFmt("Location: {0}", {NewProjectLocation_}).c_str());
+            ImGui::SameLine();
+            if (ImGui::Button(TrId("Browse...")))
+            {
+                Dialog_.OpenFolder(Window_, NewProjectLocation_,
+                                   [this](const std::string& Path)
+                                   {
+                                       if (!Path.empty())
+                                       {
+                                           Workspace_.GrantFolder(dbc::PathFromUtf8(Path));
+                                           NewProjectLocation_ = Path;
+                                       }
+                                   });
+            }
+        }
         else
         {
             ImGui::TextDisabled("%s", TrFmt("Location: {0}", {NewProjectLocation_}).c_str());
@@ -2182,7 +2304,7 @@ namespace dbc::studio
             return;
         const float Scale = Scale_ * core::platform::UiScaleHint() *
                             (static_cast<float>(Settings_.Editor.InterfacePercent) / 100.0f);
-        Theme::ApplyMetrics(Scale, core::platform::IsSandboxed());
+        Theme::ApplyMetrics(Scale, core::platform::UsesTouchUi());
         ImGui::GetStyle().FontScaleDpi = Scale;
     }
 
@@ -2233,7 +2355,7 @@ namespace dbc::studio
                 SetInterfacePercent(PendingInterfacePercent_);
                 PendingInterfacePercent_ = 0;
             }
-            if constexpr (core::platform::IsSandboxed())
+            if constexpr (core::platform::UsesTouchUi())
             {
                 // Only here does a program run on a touch screen.
                 const char* Arrows = TrId("Arrow keys");
@@ -2417,12 +2539,13 @@ namespace dbc::studio
 
         if (ImGui::BeginMenu(TrId("File")))
         {
-            if (ImGui::MenuItem(TrId("New"), "Ctrl+N"))
+            if (ImGui::MenuItem(TrId("New"), MenuShortcut("Ctrl+N", "Cmd+N")))
             {
                 Editor_.NewFile();
             }
 
-            if (ImGui::MenuItem(TrId("New Project..."), "Ctrl+Shift+N", false, !ExecutionBusy_))
+            if (ImGui::MenuItem(TrId("New Project..."), MenuShortcut("Ctrl+Shift+N", "Cmd+Shift+N"), false,
+                                !ExecutionBusy_))
             {
                 RequestNewProject();
             }
@@ -2444,7 +2567,7 @@ namespace dbc::studio
             // system to browse anyway: there the Project panel is the only way in.
             if constexpr (core::platform::HasNativeFileDialog())
             {
-                if (ImGui::MenuItem(TrId("Open..."), "Ctrl+O"))
+                if (ImGui::MenuItem(TrId("Open..."), MenuShortcut("Ctrl+O", "Cmd+O")))
                 {
                     ShowOpenFileDialog();
                 }
@@ -2452,7 +2575,7 @@ namespace dbc::studio
                 {
                     ShowOpenProjectDialog();
                 }
-                if (ImGui::MenuItem(TrId("Open Folder..."), "Ctrl+Shift+O"))
+                if (ImGui::MenuItem(TrId("Open Folder..."), MenuShortcut("Ctrl+Shift+O", "Cmd+Shift+O")))
                 {
                     ShowOpenFolderDialog();
                 }
@@ -2482,11 +2605,12 @@ namespace dbc::studio
                 }
             }
             ImGui::Separator();
-            if (ImGui::MenuItem(TrId("Save"), "Ctrl+S", false, Editor_.HasDocument()))
+            if (ImGui::MenuItem(TrId("Save"), MenuShortcut("Ctrl+S", "Cmd+S"), false, Editor_.HasDocument()))
             {
                 SaveCurrent();
             }
-            if (ImGui::MenuItem(TrId("Save As..."), "Ctrl+Shift+S", false, Editor_.HasDocument()))
+            if (ImGui::MenuItem(TrId("Save As..."), MenuShortcut("Ctrl+Shift+S", "Cmd+Shift+S"), false,
+                                Editor_.HasDocument()))
             {
                 SaveCurrentAs();
             }
@@ -2496,7 +2620,7 @@ namespace dbc::studio
                 CheckCurrentDocument();
             }
             ImGui::Separator();
-            if (ImGui::MenuItem(TrId("Quit"), "Ctrl+Q"))
+            if (ImGui::MenuItem(TrId("Quit"), MenuShortcut("Ctrl+Q", "Cmd+Q")))
             {
                 RequestQuit();
             }
@@ -2506,20 +2630,23 @@ namespace dbc::studio
         if (ImGui::BeginMenu(TrId("Edit")))
         {
             TextEditor* Editor = Editor_.CurrentEditor();
-            if (ImGui::MenuItem(TrId("Undo"), "Ctrl+Z", false, Editor != nullptr && Editor->CanUndo()))
+            if (ImGui::MenuItem(TrId("Undo"), MenuShortcut("Ctrl+Z", "Cmd+Z"), false,
+                                Editor != nullptr && Editor->CanUndo()))
             {
                 Editor->Undo();
             }
-            if (ImGui::MenuItem(TrId("Redo"), "Ctrl+Shift+Z", false, Editor != nullptr && Editor->CanRedo()))
+            if (ImGui::MenuItem(TrId("Redo"), MenuShortcut("Ctrl+Shift+Z", "Cmd+Shift+Z"), false,
+                                Editor != nullptr && Editor->CanRedo()))
             {
                 Editor->Redo();
             }
             ImGui::Separator();
-            if (ImGui::MenuItem(TrId("Find"), "Ctrl+R", false, Editor != nullptr))
+            if (ImGui::MenuItem(TrId("Find"), MenuShortcut("Ctrl+R", "Cmd+R"), false, Editor != nullptr))
             {
                 Editor_.OpenFind(false);
             }
-            if (ImGui::MenuItem(TrId("Find and Replace"), "Ctrl+Shift+R", false, Editor != nullptr))
+            if (ImGui::MenuItem(TrId("Find and Replace"), MenuShortcut("Ctrl+Shift+R", "Cmd+Shift+R"), false,
+                                Editor != nullptr))
             {
                 Editor_.OpenFind(true);
             }
@@ -2530,7 +2657,8 @@ namespace dbc::studio
             }
             ImGui::Separator();
             TextEditor* Target = SnippetTarget();
-            if (ImGui::MenuItem(TrId("Insert Snippet..."), "Ctrl+J", false, Target != nullptr))
+            if (ImGui::MenuItem(TrId("Insert Snippet..."), MenuShortcut("Ctrl+J", "Cmd+J"), false,
+                                Target != nullptr))
             {
                 Snippets_.OpenInsert(Editor_.CurrentProfile());
             }
@@ -2540,7 +2668,7 @@ namespace dbc::studio
                 Snippets_.OpenSave(Target->GetSectionText(Target->GetMainCursorSelection()), Editor_.CurrentProfile());
             }
             ImGui::Separator();
-            if (ImGui::MenuItem(TrId("Editor Settings...")))
+            if (ImGui::MenuItem(TrId("Editor Settings..."), MenuShortcut(nullptr, "Cmd+,")))
             {
                 ShowEditorSettings_ = true;
             }
@@ -2622,18 +2750,22 @@ namespace dbc::studio
                     });
             }
 #endif
+            if constexpr (core::platform::CanExportArtifacts())
+            {
+                ImGui::Separator();
+                const bool CanExport = !ExecutionBusy_ && !ExportJob_.Running() && ResolvedProject_.has_value() &&
+                                       ResolvedProject_->ExportBlockers.empty() &&
+                                       !ResolvedProject_->EntrySource.empty();
+                if (ImGui::MenuItem(TrId("Build..."), nullptr, false, CanExport))
+                    OpenBuildWindow();
+                if (ExportJob_.Running() && ImGui::MenuItem(TrId("Cancel Export")))
+                    ExportJob_.Cancel();
+                if (!LastExport_.empty() && ImGui::MenuItem(TrId("Reveal Last Export")))
+                    RevealInFileManager(LastExport_);
+            }
             ImGui::Separator();
-            const bool CanExport = core::platform::CanExportArtifacts() && !ExecutionBusy_ && !ExportJob_.Running() &&
-                                   ResolvedProject_.has_value() && ResolvedProject_->ExportBlockers.empty() &&
-                                   !ResolvedProject_->EntrySource.empty();
-            if (ImGui::MenuItem(TrId("Build..."), nullptr, false, CanExport))
-                OpenBuildWindow();
-            if (ExportJob_.Running() && ImGui::MenuItem(TrId("Cancel Export")))
-                ExportJob_.Cancel();
-            if (!LastExport_.empty() && ImGui::MenuItem(TrId("Reveal Last Export")))
-                RevealInFileManager(LastExport_);
-            ImGui::Separator();
-            if (ImGui::MenuItem(TrId("Project Settings..."), "Ctrl+,", false, !Project_.Root().empty()))
+            if (ImGui::MenuItem(TrId("Project Settings..."), MenuShortcut("Ctrl+,", nullptr), false,
+                                !Project_.Root().empty()))
             {
                 SettingsWindow_.Open(Project_.Root(), ProjectSettings_,
                                      ResolvedProject_ ? ResolvedProject_->DescriptorPath : std::nullopt);
@@ -2657,9 +2789,10 @@ namespace dbc::studio
         {
             const std::string Blocker = SceneBlocker();
             // The mode items share labels with panel toggles below, so they need distinct IDs.
-            if (ImGui::MenuItem(TrId("Code##Mode"), "Ctrl+1", Mode_ == Mode::Code))
+            if (ImGui::MenuItem(TrId("Code##Mode"), MenuShortcut("Ctrl+1", "Cmd+1"), Mode_ == Mode::Code))
                 SetMode(Mode::Code);
-            if (ImGui::MenuItem(TrId("Scene##Mode"), "Ctrl+2", Mode_ == Mode::Scene, Blocker.empty()))
+            if (ImGui::MenuItem(TrId("Scene##Mode"), MenuShortcut("Ctrl+2", "Cmd+2"), Mode_ == Mode::Scene,
+                                Blocker.empty()))
                 ShowScene();
             if (!Blocker.empty() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                 ImGui::SetTooltip("%s", Tr(Blocker.c_str()));
@@ -2671,7 +2804,7 @@ namespace dbc::studio
             ImGui::MenuItem(TrId(KPanelProblems), nullptr, &ShowProblems_);
             if (ImGui::MenuItem(TrId("Status Bar"), nullptr, &Settings_.ShowStatusBar))
                 Settings_.Save();
-            if constexpr (core::platform::IsSandboxed())
+            if constexpr (core::platform::UsesTouchUi())
             {
                 if (ImGui::MenuItem(TrId("Full Screen"), nullptr, &Settings_.FullScreen))
                 {
@@ -2688,11 +2821,11 @@ namespace dbc::studio
                     BuildDefaultLayout(ImGui::GetID(KDockSpaceName));
             }
             ImGui::Separator();
-            if (ImGui::MenuItem(TrId("Increase Text Size"), "Ctrl+="))
+            if (ImGui::MenuItem(TrId("Increase Text Size"), MenuShortcut("Ctrl+=", "Cmd+=")))
                 SetTextZoom(Settings_.Editor.TextZoom * KTextZoomStep);
-            if (ImGui::MenuItem(TrId("Decrease Text Size"), "Ctrl+-"))
+            if (ImGui::MenuItem(TrId("Decrease Text Size"), MenuShortcut("Ctrl+-", "Cmd+-")))
                 SetTextZoom(Settings_.Editor.TextZoom / KTextZoomStep);
-            if (ImGui::MenuItem(TrId("Reset Text Size"), "Ctrl+0"))
+            if (ImGui::MenuItem(TrId("Reset Text Size"), MenuShortcut("Ctrl+0", "Cmd+0")))
                 SetTextZoom(1.0f);
             ImGui::Separator();
             if (ImGui::MenuItem(TrId("Increase Interface Size")))
@@ -2842,7 +2975,7 @@ namespace dbc::studio
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         ImGui::SetCursorPos(ImVec2(Style.ItemSpacing.x, BarMargin()));
 
-        if constexpr (core::platform::IsSandboxed())
+        if constexpr (core::platform::UsesTouchUi())
         {
             // The menu bar costs a row that a small screen cannot spare all the time.
             if (ToolbarButton("##menu", ToolIcon::Menu, true, "Menus"))
@@ -3287,6 +3420,8 @@ namespace dbc::studio
     {
         ExportJob_.Shutdown();
         Execution_.Shutdown();
+        core::UninstallMacOsAppMenu();
+        core::ReleaseSecurityScopedBookmarks();
         if (SettingsLoaded_)
         {
             Settings_.Save();

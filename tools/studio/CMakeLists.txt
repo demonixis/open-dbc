@@ -36,6 +36,9 @@ target_include_directories(imgui SYSTEM PUBLIC
 
 # FreeType, already built for SDL3_ttf, renders small text more sharply than stb_truetype at 100% scale.
 target_compile_definitions(imgui PUBLIC IMGUI_ENABLE_FREETYPE)
+if(OPENDBC_SANDBOXED)
+    target_compile_definitions(imgui PRIVATE IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS)
+endif()
 target_link_libraries(imgui PUBLIC SDL3::SDL3 PRIVATE freetype)
 
 # --- Offline HTML reference ------------------------------------------------
@@ -237,8 +240,10 @@ set(STUDIO_SOURCES
     src/core/gpu_texture.hpp
     src/core/i18n.cpp
     src/core/i18n.hpp
+    src/core/launch_args.hpp
     src/core/locales.cpp
     src/core/locales.hpp
+    src/core/macos_app_menu.hpp
     src/core/media_catalogue.cpp
     src/core/media_catalogue.hpp
     src/core/new_project.cpp
@@ -247,6 +252,7 @@ set(STUDIO_SOURCES
     src/core/paths.hpp
     src/core/safe_area.hpp
     src/core/screen_keyboard.hpp
+    src/core/security_bookmarks.hpp
     src/core/stop_button.hpp
     src/core/touch_gesture.cpp
     src/core/touch_gesture.hpp
@@ -331,13 +337,23 @@ set(STUDIO_SOURCES
     src/scene/scene_renderer.hpp
 )
 
-if(NOT ANDROID AND NOT IOS)
+if(NOT ANDROID AND NOT IOS AND NOT OPENDBC_MACOS_MAS)
     list(APPEND STUDIO_SOURCES
         src/toolchain/shader_compiler.cpp
         src/toolchain/shader_compiler.hpp)
 endif()
 
 if(APPLE AND NOT IOS)
+    list(APPEND STUDIO_SOURCES src/core/macos_app_menu.mm)
+    set_source_files_properties(src/core/macos_app_menu.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+endif()
+
+if(OPENDBC_MACOS_MAS)
+    list(APPEND STUDIO_SOURCES src/core/security_bookmarks_macos.mm)
+    set_source_files_properties(src/core/security_bookmarks_macos.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+endif()
+
+if(APPLE AND NOT IOS AND NOT OPENDBC_MACOS_MAS)
     set(STUDIO_ICON "${CMAKE_CURRENT_LIST_DIR}/../../resources/editor.icns")
     set_source_files_properties("${STUDIO_ICON}" PROPERTIES
         MACOSX_PACKAGE_LOCATION Resources
@@ -362,9 +378,9 @@ if(COMMAND opendbc_deploy_resources)
 endif()
 
 # The textures of Assets > Texture Library, beside the Studio's other resources. Xcode copies the
-# folder itself on iOS, where a post-build step cannot name the bundle.
+# folder itself on iOS and macOS MAS, where a post-build step cannot populate an archive bundle.
 set(STUDIO_ASSET_LIBRARY "${CMAKE_SOURCE_DIR}/resources/asset_library")
-if(IOS)
+if(IOS OR OPENDBC_MACOS_MAS)
     set_source_files_properties("${STUDIO_ASSET_LIBRARY}" PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
     target_sources(opendbc PRIVATE "${STUDIO_ASSET_LIBRARY}")
 elseif(NOT ANDROID)
@@ -379,7 +395,7 @@ elseif(NOT ANDROID)
         VERBATIM)
 endif()
 
-if(IOS OR ANDROID)
+if(IOS OR ANDROID OR OPENDBC_MACOS_MAS)
     # The demos written for OpenDBC ship as the Samples location. They are staged at configure time,
     # without the logs of local runs, and the app's package takes the folder. A Classic demo has no
     # project file to name its dialect, so it gets the settings file the Studio would have written.
@@ -405,13 +421,12 @@ if(ANDROID)
     target_compile_definitions(opendbc PRIVATE DBC_STUDIO_SANDBOXED=1 DBC_STUDIO_ANDROID=1)
     target_sources(opendbc PRIVATE src/core/android_bridge.cpp)
 elseif(IOS)
-    # One target covers iOS, iPadOS, visionOS (Designed for iPad) and Mac
-    # Catalyst. Catalyst is a Mac but it is still the sandboxed product: no
-    # export or child processes.
     target_compile_definitions(opendbc PRIVATE DBC_STUDIO_SANDBOXED=1 DBC_STUDIO_IOS=1)
     target_sources(opendbc PRIVATE src/core/screen_keyboard_ios.mm src/core/stop_button_ios.mm)
     set_source_files_properties(src/core/screen_keyboard_ios.mm src/core/stop_button_ios.mm
         PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+elseif(OPENDBC_MACOS_MAS)
+    target_compile_definitions(opendbc PRIVATE DBC_STUDIO_SANDBOXED=1)
 endif()
 
 target_include_directories(opendbc PRIVATE src)
@@ -536,12 +551,19 @@ target_link_libraries(opendbc PRIVATE
     nlohmann_json::nlohmann_json
     opendbc_miniz
 )
-if(NOT ANDROID AND NOT IOS)
+if(NOT ANDROID AND NOT IOS AND NOT OPENDBC_MACOS_MAS)
     target_link_libraries(opendbc PRIVATE SDL3_shadercross::SDL3_shadercross spirv-cross-core)
+endif()
+
+if(IOS OR OPENDBC_MACOS_MAS)
+    set(OPENDBC_ACTIVE_BUNDLE_ID "${OPENDBC_BUNDLE_ID}")
+else()
+    set(OPENDBC_ACTIVE_BUNDLE_ID "${OPENDBC_DESKTOP_BUNDLE_ID}")
 endif()
 
 target_compile_definitions(opendbc PRIVATE
     OPENDBC_VERSION_STRING="${OPENDBC_VERSION}"
+    OPENDBC_BUNDLE_ID_STRING="${OPENDBC_ACTIVE_BUNDLE_ID}"
 )
 dbc_enable_warnings(opendbc)
 
@@ -593,7 +615,7 @@ else()
 endif()
 
 # Desktop exports start from opendbc-runner, which ships inside the Studio product.
-if(NOT ANDROID AND NOT IOS)
+if(NOT ANDROID AND NOT IOS AND NOT OPENDBC_MACOS_MAS)
     add_dependencies(opendbc opendbc-runner)
     if(APPLE)
         add_custom_command(TARGET opendbc POST_BUILD
@@ -633,7 +655,8 @@ if(IOS)
         XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2"
         # 16.3 is the first release whose libc++ formats floating-point numbers with std::to_chars.
         XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET "16.3"
-        XCODE_ATTRIBUTE_SUPPORTS_MACCATALYST "YES"
+        # Native macOS MAS ships separately under OPENDBC_BUNDLE_ID, so Catalyst stays off on iOS.
+        XCODE_ATTRIBUTE_SUPPORTS_MACCATALYST "NO"
         XCODE_ATTRIBUTE_SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD "YES"
         # Without these an archive holds no app, and there is nothing to send to the App Store.
         XCODE_ATTRIBUTE_SKIP_INSTALL "NO"
@@ -688,6 +711,88 @@ if(IOS)
     set_source_files_properties("${STUDIO_IOS_PRIVACY}" PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
     target_sources(opendbc PRIVATE "${STUDIO_IOS_PRIVACY}")
     set_target_properties(opendbc PROPERTIES XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME "AppIcon")
+elseif(OPENDBC_MACOS_MAS)
+    # --- Sandboxed Mac App Store / TestFlight product -----------------------
+    set(OPENDBC_MICROPHONE_USAGE "Programs run from OpenDBC can record sound from the microphone.")
+    configure_file("${CMAKE_SOURCE_DIR}/resources/macos/Info.plist.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/macos-Info.plist.in" @ONLY)
+
+    set(STUDIO_MAS_SHADERS ${OPENDBC_CANONICAL_SHADERS})
+    list(FILTER STUDIO_MAS_SHADERS INCLUDE REGEX "\\.msl$")
+    set_source_files_properties(${STUDIO_MAS_SHADERS} PROPERTIES
+        MACOSX_PACKAGE_LOCATION "Resources/shaders")
+    target_sources(opendbc PRIVATE ${STUDIO_MAS_SHADERS})
+
+    set_source_files_properties("${STUDIO_SAMPLE_STAGE}" PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
+    target_sources(opendbc PRIVATE "${STUDIO_SAMPLE_STAGE}")
+
+    # Generate the macOS AppIcon asset catalogue from resources/editor.png so Xcode compiles Assets.car.
+    set(STUDIO_MACOS_ASSETS "${CMAKE_CURRENT_BINARY_DIR}/Assets.xcassets")
+    set(STUDIO_MACOS_ICONSET "${STUDIO_MACOS_ASSETS}/AppIcon.appiconset")
+    file(MAKE_DIRECTORY "${STUDIO_MACOS_ICONSET}")
+    set(STUDIO_MACOS_ICON_SPECS
+        "16x16|1x|16|icon_16x16.png"
+        "16x16|2x|32|icon_16x16@2x.png"
+        "32x32|1x|32|icon_32x32.png"
+        "32x32|2x|64|icon_32x32@2x.png"
+        "128x128|1x|128|icon_128x128.png"
+        "128x128|2x|256|icon_128x128@2x.png"
+        "256x256|1x|256|icon_256x256.png"
+        "256x256|2x|512|icon_256x256@2x.png"
+        "512x512|1x|512|icon_512x512.png"
+        "512x512|2x|1024|icon_512x512@2x.png")
+    set(STUDIO_MACOS_ICON_JSON_ENTRIES)
+    foreach(STUDIO_ICON_SPEC IN LISTS STUDIO_MACOS_ICON_SPECS)
+        string(REPLACE "|" ";" STUDIO_ICON_PARTS "${STUDIO_ICON_SPEC}")
+        list(GET STUDIO_ICON_PARTS 0 STUDIO_ICON_SIZE)
+        list(GET STUDIO_ICON_PARTS 1 STUDIO_ICON_SCALE)
+        list(GET STUDIO_ICON_PARTS 2 STUDIO_ICON_PIXELS)
+        list(GET STUDIO_ICON_PARTS 3 STUDIO_ICON_FILE)
+        execute_process(
+            COMMAND /usr/bin/sips -z "${STUDIO_ICON_PIXELS}" "${STUDIO_ICON_PIXELS}"
+                    "${CMAKE_SOURCE_DIR}/resources/editor.png"
+                    --out "${STUDIO_MACOS_ICONSET}/${STUDIO_ICON_FILE}"
+            COMMAND_ERROR_IS_FATAL ANY OUTPUT_QUIET)
+        list(APPEND STUDIO_MACOS_ICON_JSON_ENTRIES
+            "{\"filename\": \"${STUDIO_ICON_FILE}\", \"idiom\": \"mac\", \"scale\": \"${STUDIO_ICON_SCALE}\", \"size\": \"${STUDIO_ICON_SIZE}\"}")
+    endforeach()
+    string(JOIN ",\n    " STUDIO_MACOS_ICON_JSON_BODY ${STUDIO_MACOS_ICON_JSON_ENTRIES})
+    file(WRITE "${STUDIO_MACOS_ASSETS}/Contents.json" "{\"info\": {\"author\": \"xcode\", \"version\": 1}}\n")
+    file(WRITE "${STUDIO_MACOS_ICONSET}/Contents.json"
+        "{\n  \"images\": [\n    ${STUDIO_MACOS_ICON_JSON_BODY}\n  ],\n  \"info\": {\"author\": \"xcode\", \"version\": 1}\n}\n")
+    set_source_files_properties("${STUDIO_MACOS_ASSETS}" PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
+    target_sources(opendbc PRIVATE "${STUDIO_MACOS_ASSETS}")
+
+    set(STUDIO_MACOS_PRIVACY "${CMAKE_CURRENT_SOURCE_DIR}/ios/PrivacyInfo.xcprivacy")
+    set_source_files_properties("${STUDIO_MACOS_PRIVACY}" PROPERTIES MACOSX_PACKAGE_LOCATION "Resources")
+    target_sources(opendbc PRIVATE "${STUDIO_MACOS_PRIVACY}")
+
+    set_target_properties(opendbc PROPERTIES
+        BUNDLE TRUE
+        MACOSX_BUNDLE TRUE
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_BINARY_DIR}/macos-Info.plist.in"
+        MACOSX_BUNDLE_COPYRIGHT "Copyright (c) 2026 Yannick Comte"
+        MACOSX_BUNDLE_BUNDLE_NAME "OpenDBC"
+        MACOSX_BUNDLE_GUI_IDENTIFIER "${OPENDBC_BUNDLE_ID}"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${OPENDBC_BUILD_NUMBER}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${OPENDBC_VERSION}"
+        MACOSX_BUNDLE_ICON_FILE "AppIcon"
+        XCODE_ATTRIBUTE_PRODUCT_BUNDLE_IDENTIFIER "${OPENDBC_BUNDLE_ID}"
+        XCODE_ATTRIBUTE_MARKETING_VERSION "${OPENDBC_VERSION}"
+        XCODE_ATTRIBUTE_CURRENT_PROJECT_VERSION "${OPENDBC_BUILD_NUMBER}"
+        XCODE_ATTRIBUTE_ASSETCATALOG_COMPILER_APPICON_NAME "AppIcon"
+        XCODE_ATTRIBUTE_CODE_SIGN_ENTITLEMENTS "${CMAKE_SOURCE_DIR}/resources/macos/opendbc-mas.entitlements"
+        XCODE_ATTRIBUTE_ENABLE_APP_SANDBOX "YES"
+        XCODE_ATTRIBUTE_ENABLE_HARDENED_RUNTIME "YES"
+        XCODE_ATTRIBUTE_SKIP_INSTALL "NO"
+        XCODE_ATTRIBUTE_INSTALL_PATH "$(LOCAL_APPS_DIR)"
+        XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "${OPENDBC_IOS_SIGNING_ALLOWED}"
+        XCODE_ATTRIBUTE_CODE_SIGN_STYLE "Automatic"
+        XCODE_ATTRIBUTE_DEVELOPMENT_TEAM "${OPENDBC_IOS_TEAM_ID}"
+        XCODE_ATTRIBUTE_DEAD_CODE_STRIPPING "YES"
+        XCODE_GENERATE_SCHEME ON
+    )
+    target_link_options(opendbc PRIVATE "LINKER:-dead_strip")
 elseif(APPLE)
     # --- Full product: signed outside the App Store, drives the toolchains --
     # configure_file fills the @VAR@ values; the ${MACOSX_BUNDLE_*} ones come from the target properties.
@@ -777,7 +882,7 @@ function(opendbc_require_canonical_host_shaders HOST_ROOT DESCRIPTION)
     endforeach()
 endfunction()
 
-if(NOT IOS AND NOT ANDROID)
+if(NOT IOS AND NOT ANDROID AND NOT OPENDBC_MACOS_MAS)
     # iOS exports are Xcode projects linking an xcframework of the two runtime archives.
     if(APPLE AND (OPENDBC_IOS_RUNTIME_LIBRARY OR OPENDBC_IOS_SIMULATOR_RUNTIME_LIBRARY))
         if(NOT OPENDBC_IOS_RUNTIME_LIBRARY OR NOT OPENDBC_IOS_SIMULATOR_RUNTIME_LIBRARY)
@@ -894,7 +999,7 @@ if(NOT IOS AND NOT ANDROID)
     endif()
 endif()
 
-if(APPLE AND NOT IOS)
+if(APPLE AND NOT IOS AND NOT OPENDBC_MACOS_MAS)
     add_custom_command(TARGET opendbc POST_BUILD
         COMMAND /usr/bin/codesign --force --sign - --timestamp=none
             --entitlements "${CMAKE_SOURCE_DIR}/resources/macos/opendbc.entitlements"
@@ -903,7 +1008,7 @@ if(APPLE AND NOT IOS)
         VERBATIM)
 endif()
 
-if(NOT IOS AND NOT ANDROID)
+if(NOT IOS AND NOT ANDROID AND NOT OPENDBC_MACOS_MAS)
     install(TARGETS opendbc
         BUNDLE DESTINATION . COMPONENT Runtime
         RUNTIME DESTINATION bin COMPONENT Runtime)

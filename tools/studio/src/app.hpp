@@ -194,8 +194,8 @@ namespace dbc::studio
         bool ShowProject_ = true;
         // Lowered on a touch screen, where the editor needs the room: they come up when there is something
         // to read.
-        bool ShowOutput_ = !core::platform::IsSandboxed();
-        bool ShowProblems_ = !core::platform::IsSandboxed();
+        bool ShowOutput_ = !core::platform::UsesTouchUi();
+        bool ShowProblems_ = !core::platform::UsesTouchUi();
         bool ShowCode_ = true;
         bool ShowMedia_ = true;
         bool ShowAbout_ = false;
