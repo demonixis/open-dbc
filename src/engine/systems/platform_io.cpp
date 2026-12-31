@@ -308,6 +308,89 @@ namespace
         SDL_ClearError();
         return Surface;
     }
+
+    uint16_t ReadLe16Bytes(const std::vector<uint8_t>& Bytes, size_t Offset)
+    {
+        return static_cast<uint16_t>(static_cast<uint16_t>(Bytes[Offset]) |
+                                     (static_cast<uint16_t>(Bytes[Offset + 1]) << 8u));
+    }
+
+    uint32_t ReadLe32Bytes(const std::vector<uint8_t>& Bytes, size_t Offset)
+    {
+        return static_cast<uint32_t>(Bytes[Offset]) | (static_cast<uint32_t>(Bytes[Offset + 1]) << 8u) |
+               (static_cast<uint32_t>(Bytes[Offset + 2]) << 16u) | (static_cast<uint32_t>(Bytes[Offset + 3]) << 24u);
+    }
+
+    void WriteLe32Bytes(std::vector<uint8_t>& Bytes, size_t Offset, uint32_t Value)
+    {
+        Bytes[Offset] = static_cast<uint8_t>(Value & 0xFFu);
+        Bytes[Offset + 1] = static_cast<uint8_t>((Value >> 8u) & 0xFFu);
+        Bytes[Offset + 2] = static_cast<uint8_t>((Value >> 16u) & 0xFFu);
+        Bytes[Offset + 3] = static_cast<uint8_t>((Value >> 24u) & 0xFFu);
+    }
+
+    // Legacy 4/8-bit BMPs sometimes declare biClrUsed < 2^bpp while still referencing higher palette indices.
+    // SDL3 rejects out-of-palette pixels; expanding the palette table to the full 2^bpp size with zero-filled
+    // (black) entries matches Windows/DirectDraw tolerance for both uncompressed and RLE BMPs.
+    SDL_Surface* LoadPalettizedBmpWithExpandedPalette(SDL_IOStream* Io)
+    {
+        constexpr size_t MaxRepairBytes = 64u * 1024u * 1024u;
+        constexpr uint32_t FileHeaderSize = 14u;
+        constexpr uint32_t MinInfoHeaderSize = 40u;
+
+        const Sint64 StreamSize = SDL_GetIOSize(Io);
+        if (StreamSize < static_cast<Sint64>(FileHeaderSize + MinInfoHeaderSize) ||
+            static_cast<uint64_t>(StreamSize) > MaxRepairBytes)
+        {
+            return nullptr;
+        }
+        if (SDL_SeekIO(Io, 0, SDL_IO_SEEK_SET) < 0)
+            return nullptr;
+
+        std::vector<uint8_t> Bytes(static_cast<size_t>(StreamSize));
+        if (!ReadExact(Io, Bytes.data(), Bytes.size()))
+            return nullptr;
+        if (Bytes[0] != 'B' || Bytes[1] != 'M')
+            return nullptr;
+
+        const uint32_t FileSizeField = ReadLe32Bytes(Bytes, 2u);
+        const uint32_t PixelOffset = ReadLe32Bytes(Bytes, 10u);
+        const uint32_t DibHeaderSize = ReadLe32Bytes(Bytes, FileHeaderSize);
+        if (DibHeaderSize < MinInfoHeaderSize ||
+            static_cast<uint64_t>(FileHeaderSize) + DibHeaderSize > Bytes.size())
+        {
+            return nullptr;
+        }
+
+        const uint16_t BitsPerPixel = ReadLe16Bytes(Bytes, FileHeaderSize + 14u);
+        const uint32_t Compression = ReadLe32Bytes(Bytes, FileHeaderSize + 16u);
+        const uint32_t ColorsUsed = ReadLe32Bytes(Bytes, FileHeaderSize + 32u);
+        const uint32_t MaxColors = BitsPerPixel == 8u ? 256u : (BitsPerPixel == 4u ? 16u : 0u);
+        if (MaxColors == 0u || ColorsUsed == 0u || ColorsUsed >= MaxColors)
+            return nullptr;
+        if (Compression != 0u && Compression != 1u && Compression != 2u)
+            return nullptr;
+
+        const uint64_t PaletteOffset = static_cast<uint64_t>(FileHeaderSize) + DibHeaderSize;
+        const uint64_t ExistingPaletteEnd = PaletteOffset + static_cast<uint64_t>(ColorsUsed) * 4u;
+        if (ExistingPaletteEnd > Bytes.size() || PixelOffset < ExistingPaletteEnd || PixelOffset > Bytes.size())
+            return nullptr;
+
+        const uint32_t ExtraBytes = (MaxColors - ColorsUsed) * 4u;
+        if (PixelOffset > std::numeric_limits<uint32_t>::max() - ExtraBytes)
+            return nullptr;
+
+        Bytes.insert(Bytes.begin() + static_cast<std::ptrdiff_t>(ExistingPaletteEnd), ExtraBytes, 0u);
+        if (FileSizeField > 0u && FileSizeField <= std::numeric_limits<uint32_t>::max() - ExtraBytes)
+            WriteLe32Bytes(Bytes, 2u, FileSizeField + ExtraBytes);
+        WriteLe32Bytes(Bytes, 10u, PixelOffset + ExtraBytes);
+        WriteLe32Bytes(Bytes, FileHeaderSize + 32u, MaxColors);
+
+        SDL_IOStream* MemIo = SDL_IOFromConstMem(Bytes.data(), Bytes.size());
+        if (!MemIo)
+            return nullptr;
+        return SDL_LoadBMP_IO(MemIo, true);
+    }
 } // namespace
 
 namespace dbc
@@ -342,7 +425,15 @@ namespace dbc
         }
 
         SDL_SeekIO(Io, 0, SDL_IO_SEEK_SET);
-        SDL_Surface* Surface = SDL_LoadBMP_IO(Io, true);
+        SDL_Surface* Surface = SDL_LoadBMP_IO(Io, false);
+        if (!Surface)
+        {
+            const std::string BmpError = SDL_GetError();
+            Surface = LoadPalettizedBmpWithExpandedPalette(Io);
+            if (!Surface && !BmpError.empty())
+                SDL_SetError("%s", BmpError.c_str());
+        }
+        SDL_CloseIO(Io);
         if (Surface)
             SDL_ClearError();
         return Surface;

@@ -1697,8 +1697,23 @@ namespace dbc
                 SDL_SetError("%s", FirstError.c_str());
             return nullptr;
         }
-        const fs::path StemPath = BasePath.parent_path() / BasePath.stem();
+        std::size_t FileSize = 0;
+        const std::unique_ptr<void, decltype(&SDL_free)> File(SDL_LoadFile(Resolved.c_str(), &FileSize), &SDL_free);
+        std::string RenderError;
+        if (File)
+        {
+            std::vector<std::int16_t> Pcm;
+            if (RenderMidiToPcm(Pcm, File.get(), FileSize, &RenderError))
+            {
+                const SDL_AudioSpec Spec = {SDL_AUDIO_S16, 2, KMidiRenderRate};
+                if (MIX_Audio* Audio = MIX_LoadRawAudio(Mixer_, Pcm.data(), Pcm.size() * sizeof(std::int16_t), &Spec))
+                    return Audio;
+                RenderError = SDL_GetError();
+            }
+        }
 
+        // Only fall back to sibling .mp3/.wav audio if built-in MIDI rendering could not decode the .mid file.
+        const fs::path StemPath = BasePath.parent_path() / BasePath.stem();
         static constexpr std::array<const char*, 2> KFallbackExts = {".mp3", ".wav"};
         for (const char* FallbackExtension : KFallbackExts)
         {
@@ -1711,21 +1726,14 @@ namespace dbc
             }
         }
 
-        std::size_t FileSize = 0;
-        const std::unique_ptr<void, decltype(&SDL_free)> File(SDL_LoadFile(Resolved.c_str(), &FileSize), &SDL_free);
         if (File)
         {
-            std::vector<std::int16_t> Pcm;
-            std::string RenderError;
-            if (!RenderMidiToPcm(Pcm, File.get(), FileSize, &RenderError))
-            {
-                // A MIDI that cannot be read plays as a clip that ends at once, so the program keeps running:
-                // `MUSIC PLAYING()` falls back to 0 and the MUSIC commands behave as usual.
-                DBC_LOG_WARN("LOAD MUSIC plays '{}' as silence: {}. Put a .mp3 or .wav of the same name next to it "
-                             "to hear it.",
-                             RequestedPath, RenderError);
-                Pcm.assign(KSilentMidiFrames * 2, 0);
-            }
+            // A MIDI that cannot be read plays as a clip that ends at once, so the program keeps running:
+            // `MUSIC PLAYING()` falls back to 0 and the MUSIC commands behave as usual.
+            DBC_LOG_WARN("LOAD MUSIC plays '{}' as silence: {}. Put a .mp3 or .wav of the same name next to it "
+                         "to hear it.",
+                         RequestedPath, RenderError);
+            std::vector<std::int16_t> Pcm(KSilentMidiFrames * 2, 0);
             const SDL_AudioSpec Spec = {SDL_AUDIO_S16, 2, KMidiRenderRate};
             if (MIX_Audio* Audio = MIX_LoadRawAudio(Mixer_, Pcm.data(), Pcm.size() * sizeof(std::int16_t), &Spec))
                 return Audio;

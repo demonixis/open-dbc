@@ -6,6 +6,7 @@
 #include "vm/compiler.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <iterator>
 #include <set>
 #include <unordered_map>
@@ -292,6 +293,58 @@ namespace dbc::interpreter
             return Result;
         }
 
+        std::string LowerAscii(std::string Value)
+        {
+            std::transform(Value.begin(), Value.end(), Value.begin(),
+                           [](unsigned char Character) { return static_cast<char>(std::tolower(Character)); });
+            return Value;
+        }
+
+        // Case-insensitive disk lookup so Windows-authored #INCLUDE casing works on case-sensitive filesystems.
+        std::optional<std::filesystem::path> ResolveExistingCaseInsensitivePath(const std::filesystem::path& Target)
+        {
+            namespace fs = std::filesystem;
+            fs::path Current = Target.is_absolute() ? Target.root_path() : dbc::PathFromUtf8(".");
+            const fs::path Remainder = Target.is_absolute() ? Target.relative_path() : Target;
+            for (const auto& Part : Remainder)
+            {
+                const std::string Piece = dbc::PathToUtf8(Part);
+                if (Piece.empty() || Piece == ".")
+                    continue;
+                if (Piece == "..")
+                {
+                    Current = Current.parent_path();
+                    continue;
+                }
+                std::error_code Ec;
+                const fs::path Exact = Current / Part;
+                if (fs::exists(Exact, Ec) && !Ec)
+                {
+                    Current = Exact;
+                    continue;
+                }
+                Ec.clear();
+                if (!fs::is_directory(Current, Ec) || Ec)
+                    return std::nullopt;
+                const std::string Wanted = LowerAscii(Piece);
+                fs::path Matched;
+                for (fs::directory_iterator It(Current, Ec), End; !Ec && It != End; It.increment(Ec))
+                {
+                    if (LowerAscii(dbc::PathToUtf8(It->path().filename())) == Wanted)
+                    {
+                        Matched = It->path();
+                        break;
+                    }
+                }
+                if (Ec || Matched.empty())
+                    return std::nullopt;
+                Current = std::move(Matched);
+            }
+            std::error_code Ec;
+            if (!fs::is_regular_file(Current, Ec) || Ec)
+                return std::nullopt;
+            return Current;
+        }
     } // namespace
 
     bool ExecutionService::Prepare(ExecutionRequest Request)
@@ -317,6 +370,11 @@ namespace dbc::interpreter
         (void)Profile;
         std::size_t Size = 0;
         void* Bytes = SDL_LoadFile(dbc::PathToUtf8(NormalizedPath).c_str(), &Size);
+        if (Bytes == nullptr)
+        {
+            if (const auto Resolved = ResolveExistingCaseInsensitivePath(NormalizedPath))
+                Bytes = SDL_LoadFile(dbc::PathToUtf8(*Resolved).c_str(), &Size);
+        }
         if (Bytes == nullptr)
         {
             Error = "Failed to read source file '" + dbc::PathToUtf8(NormalizedPath) + "'";

@@ -12,7 +12,10 @@
 #include "text_state.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <filesystem>
+#include <string_view>
 #include <unordered_set>
 
 #ifdef _WIN32
@@ -32,6 +35,104 @@ namespace dbc
             std::transform(Value.begin(), Value.end(), Value.begin(),
                            [](unsigned char Ch) { return static_cast<char>(std::tolower(Ch)); });
             return Value;
+        }
+
+        [[nodiscard]] bool IsValidUtf8(std::string_view Text)
+        {
+            size_t Index = 0;
+            while (Index < Text.size())
+            {
+                const unsigned char Lead = static_cast<unsigned char>(Text[Index]);
+                if (Lead < 0x80u)
+                {
+                    ++Index;
+                    continue;
+                }
+                if (Lead >= 0xC2u && Lead <= 0xDFu)
+                {
+                    if (Index + 1u >= Text.size())
+                        return false;
+                    const unsigned char B1 = static_cast<unsigned char>(Text[Index + 1u]);
+                    if ((B1 & 0xC0u) != 0x80u)
+                        return false;
+                    Index += 2u;
+                    continue;
+                }
+                if (Lead >= 0xE0u && Lead <= 0xEFu)
+                {
+                    if (Index + 2u >= Text.size())
+                        return false;
+                    const unsigned char B1 = static_cast<unsigned char>(Text[Index + 1u]);
+                    const unsigned char B2 = static_cast<unsigned char>(Text[Index + 2u]);
+                    if ((B1 & 0xC0u) != 0x80u || (B2 & 0xC0u) != 0x80u)
+                        return false;
+                    if (Lead == 0xE0u && B1 < 0xA0u)
+                        return false;
+                    if (Lead == 0xEDu && B1 >= 0xA0u)
+                        return false;
+                    Index += 3u;
+                    continue;
+                }
+                if (Lead >= 0xF0u && Lead <= 0xF4u)
+                {
+                    if (Index + 3u >= Text.size())
+                        return false;
+                    const unsigned char B1 = static_cast<unsigned char>(Text[Index + 1u]);
+                    const unsigned char B2 = static_cast<unsigned char>(Text[Index + 2u]);
+                    const unsigned char B3 = static_cast<unsigned char>(Text[Index + 3u]);
+                    if ((B1 & 0xC0u) != 0x80u || (B2 & 0xC0u) != 0x80u || (B3 & 0xC0u) != 0x80u)
+                        return false;
+                    if (Lead == 0xF0u && B1 < 0x90u)
+                        return false;
+                    if (Lead == 0xF4u && B1 > 0x8Fu)
+                        return false;
+                    Index += 4u;
+                    continue;
+                }
+                return false;
+            }
+            return true;
+        }
+
+        // Legacy DarkBASIC Classic sources (such as the French CD1 tutorials) store accented text in Windows-1252.
+        // Valid UTF-8 passes through unchanged; invalid UTF-8 byte sequences are transcoded from Windows-1252.
+        [[nodiscard]] std::string EnsureUtf8Text(std::string_view Text)
+        {
+            if (IsValidUtf8(Text))
+                return std::string(Text);
+
+            static constexpr std::array<uint16_t, 32> KCp1252Table = {
+                0x20ACu, 0x0081u, 0x201Au, 0x0192u, 0x201Eu, 0x2026u, 0x2020u, 0x2021u,
+                0x02C6u, 0x2030u, 0x0160u, 0x2039u, 0x0152u, 0x008Du, 0x017Du, 0x008Fu,
+                0x0090u, 0x2018u, 0x2019u, 0x201Cu, 0x201Du, 0x2022u, 0x2013u, 0x2014u,
+                0x02DCu, 0x2122u, 0x0161u, 0x203Au, 0x0153u, 0x009Du, 0x017Eu, 0x0178u,
+            };
+
+            std::string Output;
+            Output.reserve(Text.size() + Text.size() / 4u);
+            for (const char Raw : Text)
+            {
+                const unsigned char Byte = static_cast<unsigned char>(Raw);
+                if (Byte < 0x80u)
+                {
+                    Output.push_back(static_cast<char>(Byte));
+                    continue;
+                }
+                const uint32_t Codepoint =
+                    Byte < 0xA0u ? static_cast<uint32_t>(KCp1252Table[Byte - 0x80u]) : static_cast<uint32_t>(Byte);
+                if (Codepoint < 0x800u)
+                {
+                    Output.push_back(static_cast<char>(0xC0u | (Codepoint >> 6u)));
+                    Output.push_back(static_cast<char>(0x80u | (Codepoint & 0x3Fu)));
+                }
+                else
+                {
+                    Output.push_back(static_cast<char>(0xE0u | (Codepoint >> 12u)));
+                    Output.push_back(static_cast<char>(0x80u | ((Codepoint >> 6u) & 0x3Fu)));
+                    Output.push_back(static_cast<char>(0x80u | (Codepoint & 0x3Fu)));
+                }
+            }
+            return Output;
         }
 
         [[nodiscard]] std::string CanonicalFontName(const std::string& Name)
@@ -406,13 +507,15 @@ namespace dbc
             return true;
         }
 
+        const std::string Utf8Value = EnsureUtf8Text(Value);
         int MaxW = 0;
         int TotalH = 0;
         size_t Start = 0;
-        while (Start <= Value.size())
+        while (Start <= Utf8Value.size())
         {
-            const size_t End = Value.find('\n', Start);
-            const std::string Line = Value.substr(Start, End == std::string::npos ? std::string::npos : End - Start);
+            const size_t End = Utf8Value.find('\n', Start);
+            const std::string Line =
+                Utf8Value.substr(Start, End == std::string::npos ? std::string::npos : End - Start);
 
             int LineW = 0;
             int LineH = 0;
@@ -597,6 +700,7 @@ namespace dbc
             return true;
         }
 
+        const std::string Utf8Value = EnsureUtf8Text(Value);
         const int BmpId = Kernel_.ImageStoreRef().CurrentBitmap();
         if (BmpId == 0)
             if (!Kernel_.Sprites().MaterializePresentedBobTrails(Error))
@@ -632,7 +736,8 @@ namespace dbc
                 const SDL_Color Fg{static_cast<Uint8>((InkForeColor_ >> 16) & 0xFF),
                                    static_cast<Uint8>((InkForeColor_ >> 8) & 0xFF),
                                    static_cast<Uint8>(InkForeColor_ & 0xFF), 255};
-                SDL_Surface* TextSurface = TTF_RenderText_Blended(ActiveTextFont_, Value.c_str(), Value.size(), Fg);
+                SDL_Surface* TextSurface =
+                    TTF_RenderText_Blended(ActiveTextFont_, Utf8Value.c_str(), Utf8Value.size(), Fg);
                 if (!TextSurface)
                 {
                     if (Error)
@@ -665,7 +770,7 @@ namespace dbc
                 return true;
         }
 
-        QueueTextLine(DebugTextLines_, X, Y, Value);
+        QueueTextLine(DebugTextLines_, X, Y, Utf8Value);
         return true;
     }
 
@@ -673,7 +778,7 @@ namespace dbc
     {
         if (!Value.empty())
         {
-            QueueTextLine(OverlayTextLines_, X, Y, Value);
+            QueueTextLine(OverlayTextLines_, X, Y, EnsureUtf8Text(Value));
         }
     }
 

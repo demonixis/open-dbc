@@ -184,6 +184,119 @@ namespace dbc
         return Repaired;
     }
 
+    [[nodiscard]] bool ConsumeXUnsignedInt(const std::string& Source, std::size_t& Position, std::uint64_t& Value)
+    {
+        SkipXWhitespace(Source, Position);
+        const std::size_t Start = Position;
+        std::uint64_t Result = 0;
+        while (Position < Source.size() && std::isdigit(static_cast<unsigned char>(Source[Position])) != 0)
+        {
+            const std::uint64_t Digit = static_cast<std::uint64_t>(Source[Position] - '0');
+            if (Result <= (std::numeric_limits<std::uint64_t>::max() - Digit) / 10u)
+                Result = Result * 10u + Digit;
+            ++Position;
+        }
+        if (Position == Start)
+            return false;
+        Value = Result;
+        return true;
+    }
+
+    // Legacy DirectX .X exporters occasionally emit `;,` between MeshMaterialList face-material indices
+    // (e.g. `2;,` instead of `2,`), which DirectX Retained Mode tolerated and Assimp rejects.
+    [[nodiscard]] bool RepairMeshMaterialListSeparators(std::string& Source)
+    {
+        if (Source.size() < 16 || Source.compare(0, 4, "xof ") != 0 || Source.compare(8, 4, "txt ") != 0)
+        {
+            return false;
+        }
+
+        constexpr std::string_view ListToken = "MeshMaterialList";
+        bool Repaired = false;
+        std::size_t SearchPosition = 0;
+        while ((SearchPosition = Source.find(ListToken, SearchPosition)) != std::string::npos)
+        {
+            const std::size_t TokenEnd = SearchPosition + ListToken.size();
+            if ((SearchPosition > 0 && IsXIdentifierCharacter(Source[SearchPosition - 1])) ||
+                (TokenEnd < Source.size() && IsXIdentifierCharacter(Source[TokenEnd])))
+            {
+                SearchPosition = TokenEnd;
+                continue;
+            }
+
+            std::size_t Position = TokenEnd;
+            SkipXWhitespace(Source, Position);
+            while (Position < Source.size() && IsXIdentifierCharacter(Source[Position]))
+                ++Position;
+            SkipXWhitespace(Source, Position);
+            if (Position >= Source.size() || Source[Position] != '{')
+            {
+                SearchPosition = TokenEnd;
+                continue;
+            }
+            ++Position;
+
+            std::uint64_t MaterialCount = 0;
+            std::uint64_t FaceCount = 0;
+            if (!ConsumeXUnsignedInt(Source, Position, MaterialCount))
+            {
+                SearchPosition = TokenEnd;
+                continue;
+            }
+            SkipXWhitespace(Source, Position);
+            if (Position >= Source.size() || Source[Position] != ';')
+            {
+                SearchPosition = TokenEnd;
+                continue;
+            }
+            ++Position;
+
+            if (!ConsumeXUnsignedInt(Source, Position, FaceCount))
+            {
+                SearchPosition = TokenEnd;
+                continue;
+            }
+            SkipXWhitespace(Source, Position);
+            if (Position >= Source.size() || Source[Position] != ';')
+            {
+                SearchPosition = TokenEnd;
+                continue;
+            }
+            ++Position;
+
+            for (std::uint64_t Index = 0; Index < FaceCount && Position < Source.size(); ++Index)
+            {
+                std::uint64_t MaterialIndex = 0;
+                if (!ConsumeXUnsignedInt(Source, Position, MaterialIndex))
+                    break;
+                SkipXWhitespace(Source, Position);
+                if (Index + 1u >= FaceCount || Position >= Source.size())
+                    break;
+                if (Source[Position] == ';')
+                {
+                    std::size_t AfterSemi = Position + 1u;
+                    SkipXWhitespace(Source, AfterSemi);
+                    if (AfterSemi < Source.size() && Source[AfterSemi] == ',')
+                    {
+                        Source.erase(Position, 1u);
+                        Repaired = true;
+                        Position = AfterSemi;
+                        continue;
+                    }
+                    break;
+                }
+                if (Source[Position] == ',')
+                {
+                    ++Position;
+                    continue;
+                }
+                break;
+            }
+            SearchPosition = Position;
+        }
+        return Repaired;
+    }
+
     [[nodiscard]] bool ReadAssimpSource(const std::string& Path, std::string& Source)
     {
         SdlAssimpIOSystem IoSystem;
@@ -209,19 +322,22 @@ namespace dbc
         Result.Scene = Result.ImporterValue->ReadFile(Path, Flags);
         if (!Result.Scene && FileExtensionLower(Path) == ".x")
         {
-            const char* Error = Result.ImporterValue->GetErrorString();
             std::string RepairedSource;
-            if (Error && std::string_view(Error).find("Semicolon expected.") != std::string_view::npos &&
-                ReadAssimpSource(Path, RepairedSource) && RepairSingleTerminatedFrameMatrices(RepairedSource))
+            if (ReadAssimpSource(Path, RepairedSource))
             {
-                std::unique_ptr<Assimp::Importer> Retry = std::make_unique<Assimp::Importer>();
-                Retry->SetIOHandler(new SdlAssimpIOSystem());
-                const aiScene* RetriedScene =
-                    Retry->ReadFileFromMemory(RepairedSource.data(), RepairedSource.size(), Flags, "x");
-                if (RetriedScene)
+                const bool RepairedMatrices = RepairSingleTerminatedFrameMatrices(RepairedSource);
+                const bool RepairedMaterialLists = RepairMeshMaterialListSeparators(RepairedSource);
+                if (RepairedMatrices || RepairedMaterialLists)
                 {
-                    Result.ImporterValue = std::move(Retry);
-                    Result.Scene = RetriedScene;
+                    std::unique_ptr<Assimp::Importer> Retry = std::make_unique<Assimp::Importer>();
+                    Retry->SetIOHandler(new SdlAssimpIOSystem());
+                    const aiScene* RetriedScene =
+                        Retry->ReadFileFromMemory(RepairedSource.data(), RepairedSource.size(), Flags, "x");
+                    if (RetriedScene || (Retry->GetErrorString() && *Retry->GetErrorString()))
+                    {
+                        Result.ImporterValue = std::move(Retry);
+                        Result.Scene = RetriedScene;
+                    }
                 }
             }
         }

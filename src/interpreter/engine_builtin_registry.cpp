@@ -3795,8 +3795,55 @@ namespace dbc::interpreter::detail
                               {
                                   namespace fs = std::filesystem;
                                   std::error_code Ec;
-                                  const bool Exists =
-                                      fs::is_regular_file(ResolveNativeAssetPath(Ctx, Args[0].AsString()), Ec);
+                                  const fs::path Target = ResolveNativeAssetPath(Ctx, Args[0].AsString());
+                                  if (fs::is_regular_file(Target, Ec) && !Ec)
+                                      return BuiltinValue::FromNumber(1.0);
+                                  const auto LowerAscii = [](std::string Value)
+                                  {
+                                      std::transform(Value.begin(), Value.end(), Value.begin(),
+                                                     [](unsigned char Character)
+                                                     { return static_cast<char>(std::tolower(Character)); });
+                                      return Value;
+                                  };
+                                  fs::path Current = Target.is_absolute() ? Target.root_path() : dbc::PathFromUtf8(".");
+                                  const fs::path Remainder = Target.is_absolute() ? Target.relative_path() : Target;
+                                  for (const auto& Part : Remainder)
+                                  {
+                                      const std::string Piece = dbc::PathToUtf8(Part);
+                                      if (Piece.empty() || Piece == ".")
+                                          continue;
+                                      if (Piece == "..")
+                                      {
+                                          Current = Current.parent_path();
+                                          continue;
+                                      }
+                                      Ec.clear();
+                                      const fs::path Exact = Current / Part;
+                                      if (fs::exists(Exact, Ec) && !Ec)
+                                      {
+                                          Current = Exact;
+                                          continue;
+                                      }
+                                      Ec.clear();
+                                      if (!fs::is_directory(Current, Ec) || Ec)
+                                          return BuiltinValue::FromNumber(0.0);
+                                      const std::string Wanted = LowerAscii(Piece);
+                                      fs::path Matched;
+                                      for (fs::directory_iterator It(Current, Ec), End; !Ec && It != End;
+                                           It.increment(Ec))
+                                      {
+                                          if (LowerAscii(dbc::PathToUtf8(It->path().filename())) == Wanted)
+                                          {
+                                              Matched = It->path();
+                                              break;
+                                          }
+                                      }
+                                      if (Ec || Matched.empty())
+                                          return BuiltinValue::FromNumber(0.0);
+                                      Current = std::move(Matched);
+                                  }
+                                  Ec.clear();
+                                  const bool Exists = fs::is_regular_file(Current, Ec) && !Ec;
                                   return BuiltinValue::FromNumber(Exists ? 1.0 : 0.0);
                               }}},
                             {"RGBB",

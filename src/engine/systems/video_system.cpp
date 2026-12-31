@@ -8,8 +8,11 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <vector>
 
 namespace dbc
 {
@@ -17,6 +20,80 @@ namespace dbc
     {
         // The Classic help limits LOAD ANIMATION to numbers 1 to 32.
         constexpr int KMaximumAnimationNumber = 32;
+
+        uint32_t ReadLe32(const uint8_t* Data)
+        {
+            return static_cast<uint32_t>(Data[0]) | (static_cast<uint32_t>(Data[1]) << 8u) |
+                   (static_cast<uint32_t>(Data[2]) << 16u) | (static_cast<uint32_t>(Data[3]) << 24u);
+        }
+
+        bool ReadAviHeaderDimensions(const std::string& Path, int& OutWidth, int& OutHeight)
+        {
+            SDL_IOStream* Io = SDL_IOFromFile(Path.c_str(), "rb");
+            if (!Io)
+                return false;
+            constexpr size_t MaxProbeBytes = 64u * 1024u;
+            std::array<uint8_t, 12> RiffHeader{};
+            if (SDL_ReadIO(Io, RiffHeader.data(), RiffHeader.size()) != RiffHeader.size() ||
+                std::memcmp(RiffHeader.data(), "RIFF", 4) != 0 || std::memcmp(RiffHeader.data() + 8, "AVI ", 4) != 0)
+            {
+                SDL_CloseIO(Io);
+                return false;
+            }
+            const Sint64 StreamSize = SDL_GetIOSize(Io);
+            const size_t BufferSize = StreamSize > 12 ? std::min<size_t>(static_cast<size_t>(StreamSize), MaxProbeBytes)
+                                                      : MaxProbeBytes;
+            std::vector<uint8_t> Data(BufferSize);
+            std::memcpy(Data.data(), RiffHeader.data(), RiffHeader.size());
+            const size_t TailRead =
+                BufferSize > 12u ? SDL_ReadIO(Io, Data.data() + 12u, BufferSize - 12u) : static_cast<size_t>(0);
+            SDL_CloseIO(Io);
+            const size_t TotalBytes = 12u + TailRead;
+            const uint64_t RiffLimit =
+                std::min<uint64_t>(TotalBytes, static_cast<uint64_t>(ReadLe32(Data.data() + 4u)) + 8u);
+
+            size_t Pos = 12u;
+            while (Pos + 8u <= RiffLimit)
+            {
+                const uint32_t ChunkSize = ReadLe32(Data.data() + Pos + 4u);
+                const size_t PayloadStart = Pos + 8u;
+                if (std::memcmp(Data.data() + Pos, "LIST", 4) == 0 && ChunkSize >= 4u &&
+                    PayloadStart + 4u <= RiffLimit && std::memcmp(Data.data() + PayloadStart, "hdrl", 4) == 0)
+                {
+                    const size_t ListEnd = static_cast<size_t>(
+                        std::min<uint64_t>(RiffLimit, PayloadStart + static_cast<uint64_t>(ChunkSize)));
+                    size_t Sub = PayloadStart + 4u;
+                    while (Sub + 8u <= ListEnd)
+                    {
+                        const uint32_t SubSize = ReadLe32(Data.data() + Sub + 4u);
+                        const size_t SubPayload = Sub + 8u;
+                        if (std::memcmp(Data.data() + Sub, "avih", 4) == 0 && SubSize >= 40u &&
+                            SubPayload + 40u <= ListEnd)
+                        {
+                            const uint32_t Width = ReadLe32(Data.data() + SubPayload + 32u);
+                            const uint32_t Height = ReadLe32(Data.data() + SubPayload + 36u);
+                            if (Width > 0u && Width <= 16384u && Height > 0u && Height <= 16384u)
+                            {
+                                OutWidth = static_cast<int>(Width);
+                                OutHeight = static_cast<int>(Height);
+                                return true;
+                            }
+                            return false;
+                        }
+                        const uint64_t PaddedSub = static_cast<uint64_t>(SubSize) + (SubSize & 1u);
+                        if (SubPayload + PaddedSub > ListEnd)
+                            break;
+                        Sub = static_cast<size_t>(SubPayload + PaddedSub);
+                    }
+                    return false;
+                }
+                const uint64_t Padded = static_cast<uint64_t>(ChunkSize) + (ChunkSize & 1u);
+                if (PayloadStart + Padded > RiffLimit)
+                    break;
+                Pos = static_cast<size_t>(PayloadStart + Padded);
+            }
+            return false;
+        }
     } // namespace
 
     VideoSystem::VideoSystem(EngineKernel& Kernel) : Kernel_(Kernel) {}
@@ -99,6 +176,8 @@ namespace dbc
         else
         {
             // Period AVI codecs are common in Classic programs; they keep running without the video.
+            // Parse RIFF avih dimensions when present so ANIMATION WIDTH/HEIGHT and PLACE ANIMATION work.
+            (void)ReadAviHeaderDimensions(Path, Value.Width, Value.Height);
             DBC_LOG_WARN("LOAD ANIMATION: animation {} stays inert, '{}' cannot be played: {}", AnimationId, Path,
                          Reason);
         }
@@ -209,7 +288,17 @@ namespace dbc
     bool VideoSystem::PlaceAnimation(int AnimationId, const AnimationArea& Area, std::string* Error)
     {
         Animation* Value = RequireAnimation(AnimationId, "PLACE ANIMATION", Error);
-        if (!Value || !ValidateArea(Area, "PLACE ANIMATION", Error))
+        if (!Value)
+            return false;
+        // When an inert video has unknown 0x0 dimensions, tolerate `PLACE ANIMATION id, x, y, x + w, y + h`.
+        if (!Value->Decoder && Value->Width == 0 && Value->Height == 0 && Area.Right == Area.Left &&
+            Area.Bottom == Area.Top)
+        {
+            Value->X = Area.Left;
+            Value->Y = Area.Top;
+            return true;
+        }
+        if (!ValidateArea(Area, "PLACE ANIMATION", Error))
             return false;
         Value->X = Area.Left;
         Value->Y = Area.Top;

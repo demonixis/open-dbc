@@ -1,4 +1,5 @@
 #include "file_io_system.hpp"
+#include "../engine_math.hpp"
 #include "engine_kernel.hpp"
 #include "log.hpp"
 #include "path_utf8.hpp"
@@ -141,7 +142,14 @@ namespace dbc
         }
         auto Fh = std::make_unique<FileHandle>();
         Fh->Mode = FileMode::Read;
-        Fh->Stream.open(dbc::PathFromUtf8(Path), std::ios::in | std::ios::binary);
+        const std::filesystem::path InputPath = dbc::PathFromUtf8(Path);
+        Fh->Stream.open(InputPath, std::ios::in | std::ios::binary);
+        if (!Fh->Stream.is_open())
+        {
+            std::filesystem::path Resolved;
+            if (ResolveCaseInsensitivePath(Resolved, dbc::PathFromUtf8("."), InputPath) && !Resolved.empty())
+                Fh->Stream.open(Resolved, std::ios::in | std::ios::binary);
+        }
         if (!Fh->Stream.is_open())
         {
             if (Error)

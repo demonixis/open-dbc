@@ -61,6 +61,15 @@ namespace dbc
         {
             if (!Surface || DivideTextureSize <= 1)
                 return Surface;
+            // SDL_ScaleSurface does not support all indexed formats (such as 4-bit BMPs); convert first.
+            if (SDL_ISPIXELFORMAT_INDEXED(Surface->format))
+            {
+                SDL_Surface* Rgba = SDL_ConvertSurface(Surface, SDL_PIXELFORMAT_RGBA32);
+                SDL_DestroySurface(Surface);
+                if (!Rgba)
+                    return nullptr;
+                Surface = Rgba;
+            }
             SDL_Surface* Scaled = SDL_ScaleSurface(Surface, std::max(1, Surface->w / DivideTextureSize),
                                                    std::max(1, Surface->h / DivideTextureSize), SDL_SCALEMODE_LINEAR);
             SDL_DestroySurface(Surface);
@@ -312,10 +321,7 @@ namespace dbc
         }
         else if (TextureFlag != 1 && DivideTextureSize > 1)
         {
-            SDL_Surface* Scaled = SDL_ScaleSurface(Surface, std::max(1, Surface->w / DivideTextureSize),
-                                                   std::max(1, Surface->h / DivideTextureSize), SDL_SCALEMODE_LINEAR);
-            SDL_DestroySurface(Surface);
-            Surface = Scaled;
+            Surface = ApplyTextureDivision(Surface, DivideTextureSize);
             if (!Surface)
             {
                 if (Error)
@@ -1763,16 +1769,22 @@ namespace dbc
         Loaded.Width = Surface->w;
         Loaded.Height = Surface->h;
         Loaded.SourcePath = SourcePath;
-        if (!DetectSurfaceAlpha(Surface, Loaded.HasAlpha, Loaded.HasPartialAlpha, Error))
-            return false;
-        Loaded.Surface = SDL_DuplicateSurface(Surface);
+        // Retain pixels as RGBA32: SDL_DuplicateSurface fails on some indexed surfaces (e.g. 4-bit BMPs).
+        Loaded.Surface = Surface->format == SDL_PIXELFORMAT_RGBA32
+                             ? SDL_DuplicateSurface(Surface)
+                             : SDL_ConvertSurface(Surface, SDL_PIXELFORMAT_RGBA32);
         if (!Loaded.Surface)
         {
             if (Error)
                 *Error = std::string("Cannot retain image pixels: ") + SDL_GetError();
             return false;
         }
-        Loaded.GpuTexture = Kernel_.Gpu().CreateGpuTextureFromSurface(Surface);
+        if (!DetectSurfaceAlpha(Loaded.Surface, Loaded.HasAlpha, Loaded.HasPartialAlpha, Error))
+        {
+            DestroyImage(Loaded);
+            return false;
+        }
+        Loaded.GpuTexture = Kernel_.Gpu().CreateGpuTextureFromSurface(Loaded.Surface);
         if (!Loaded.GpuTexture)
         {
             if (Error)
