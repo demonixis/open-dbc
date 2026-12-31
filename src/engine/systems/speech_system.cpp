@@ -4,8 +4,8 @@
 #include "engine_kernel.hpp"
 
 #if defined(_WIN32)
-#include <sapi.h>
 #include <windows.h>
+#include <sapi.h>
 #endif
 
 namespace dbc

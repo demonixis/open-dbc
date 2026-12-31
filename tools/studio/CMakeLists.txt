@@ -54,6 +54,9 @@ FetchContent_MakeAvailable(litehtml)
 set(LITEHTML_BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(EXTERNAL_GUMBO OFF CACHE BOOL "" FORCE)
 add_subdirectory("${litehtml_SOURCE_DIR}" "${litehtml_BINARY_DIR}" EXCLUDE_FROM_ALL)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND TARGET litehtml)
+    target_compile_options(litehtml PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-include;cstdlib>)
+endif()
 
 opendbc_fetch_dependency(imhtml
     https://github.com/BigJk/ImHTML.git

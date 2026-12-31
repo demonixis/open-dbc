@@ -174,10 +174,12 @@ namespace dbc
             return Buffer;
         }
 
+#if !defined(_WIN32)
         bool IsOpticalFileSystem(const std::string& Type)
         {
             return Type == "cd9660" || Type == "iso9660" || Type == "udf" || Type == "cddafs";
         }
+#endif
 
 #if defined(__linux__)
         struct MountEntry

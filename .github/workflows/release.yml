@@ -1,0 +1,113 @@
+name: Release
+
+# Builds the native Windows x64 MSVC release ZIP (with vendored DXC HLSL effect compilation)
+# and its SHA256SUMS. Local cross-compiled Windows ZIPs can also be produced from macOS/Linux
+# via the `windows-cross` / `windows-cross-arm64` CMake presets (`llvm-mingw`, without DXC).
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CMAKE_C_COMPILER_LAUNCHER: ccache
+  CMAKE_CXX_COMPILER_LAUNCHER: ccache
+
+jobs:
+  windows-msvc:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      - uses: ./.github/actions/setup-build
+        with:
+          job: windows-release
+          ccache-size: 3G
+
+      - name: Configure native Windows MSVC release
+        run: cmake --preset windows-release
+
+      - name: Build Studio and runner
+        run: cmake --build --preset windows-release --parallel 4 --target opendbc
+
+      - name: Install and qualify Runtime component
+        run: >-
+          python scripts/qualify_install.py
+          --build-dir build/windows-release
+          --destination "$env:RUNNER_TEMP\OpenDBC-windows-install"
+
+      - name: Verify static linkage, DXC support and CLI version
+        run: |
+          $Bin = "$env:RUNNER_TEMP\OpenDBC-windows-install\bin"
+          if (-not (Test-Path "$Bin\licenses\DirectXShaderCompiler.txt")) {
+            throw "Expected DirectXShaderCompiler.txt in native MSVC release"
+          }
+          ./scripts/check_static_link.ps1 -Strict -Binary "$Bin\opendbc.exe"
+          ./scripts/check_static_link.ps1 -Strict -Binary "$Bin\opendbc-runner.exe"
+          ./scripts/check_static_link.ps1 -Strict -Binary "$Bin\openxr_loader.dll"
+          & "$Bin\opendbc.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "opendbc.exe --version failed" }
+          & "$Bin\opendbc-runner.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "opendbc-runner.exe --version failed" }
+
+      - name: Package Windows MSVC ZIP and SHA256SUMS
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $CmakeText = Get-Content -Raw "CMakeLists.txt"
+          if ($CmakeText -notmatch '(?m)^project\(OpenDBC VERSION ([0-9]+\.[0-9]+\.[0-9]+)') {
+            throw "Could not read OpenDBC VERSION from CMakeLists.txt"
+          }
+          $Version = $Matches[1]
+          $Build = (git rev-list --count HEAD).Trim()
+          $FolderName = "OpenDBC-windows-$Version-$Build-x64-msvc"
+          $ArchiveName = "$FolderName.zip"
+          $StageRoot = Join-Path $env:RUNNER_TEMP "release-stage"
+          $OutDir = Join-Path $env:RUNNER_TEMP "release-out"
+          New-Item -ItemType Directory -Force -Path $StageRoot, $OutDir | Out-Null
+
+          Move-Item "$env:RUNNER_TEMP\OpenDBC-windows-install\bin" (Join-Path $StageRoot $FolderName)
+          $ArchivePath = Join-Path $OutDir $ArchiveName
+          tar -a -cf $ArchivePath -C $StageRoot $FolderName
+          if ($LASTEXITCODE -ne 0) { throw "tar failed to create $ArchiveName" }
+          python -m zipfile -t $ArchivePath
+          if ($LASTEXITCODE -ne 0) { throw "ZIP integrity test failed for $ArchiveName" }
+
+          $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ArchivePath).Hash.ToLowerInvariant()
+          $ChecksumsPath = Join-Path $OutDir "SHA256SUMS-windows-x64-msvc.txt"
+          "$Hash  $ArchiveName`n" | Set-Content -NoNewline -Encoding ascii -LiteralPath $ChecksumsPath
+
+          "ARCHIVE_PATH=$ArchivePath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CHECKSUMS_PATH=$ChecksumsPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: opendbc-windows-x64-msvc
+          path: |
+            ${{ env.ARCHIVE_PATH }}
+            ${{ env.CHECKSUMS_PATH }}
+          if-no-files-found: error
+
+      - name: Attach assets to tag release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $Tag = "${{ github.ref_name }}"
+          gh release view "$Tag" > $null 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            gh release create "$Tag" --draft --generate-notes
+          }
+          gh release upload "$Tag" "$env:ARCHIVE_PATH" "$env:CHECKSUMS_PATH" --clobber

@@ -238,6 +238,14 @@ function(opendbc_configure_openxr)
         https://github.com/KhronosGroup/OpenXR-SDK.git
         24a1f2b92d212501a2b1b8d30ffd53abf55fcfa8)
     FetchContent_MakeAvailable(opendbc_openxr)
+    if(MINGW AND TARGET openxr_loader)
+        # OpenXR-SDK sets an ELF --version-script for non-Apple Clang/GCC and a lib prefix on MinGW.
+        set_target_properties(openxr_loader PROPERTIES
+            PREFIX ""
+            LINK_FLAGS ""
+        )
+        target_sources(openxr_loader PRIVATE "${opendbc_openxr_SOURCE_DIR}/src/loader/openxr-loader.def")
+    endif()
     set(OPENDBC_OPENXR_SOURCE_DIR "${opendbc_openxr_SOURCE_DIR}" PARENT_SCOPE)
 endfunction()
 if(NOT ANDROID AND NOT IOS)
@@ -368,7 +376,7 @@ opendbc_fetch_dependency(assimp
 )
 FetchContent_MakeAvailable(assimp)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND TARGET assimp)
-    target_compile_options(assimp PRIVATE -Wno-nontrivial-memcall)
+    target_compile_options(assimp PRIVATE -Wno-nontrivial-memcall $<$<COMPILE_LANGUAGE:CXX>:-include;iosfwd>)
 endif()
 
 opendbc_fetch_dependency(glm
@@ -455,8 +463,8 @@ else()
     endif()
 endif()
 set_target_properties(opendbc_vorbisenc PROPERTIES POSITION_INDEPENDENT_CODE ON)
-# ENet links the Windows socket libraries for MinGW only.
-if(WIN32)
+# ENet links the Windows socket libraries for MinGW only (with the plain signature).
+if(WIN32 AND NOT MINGW)
   target_link_libraries(enet INTERFACE ws2_32 winmm)
 endif()
 
@@ -484,7 +492,9 @@ opendbc_fetch_dependency(JoltPhysics
 FetchContent_MakeAvailable(JoltPhysics)
 
 if(APPLE OR (NOT ANDROID AND NOT IOS))
-    if(ANDROID OR IOS)
+    if(ANDROID OR IOS OR MINGW)
+        # DirectXShaderCompiler's Windows implementation requires MSVC + ATL (<atlbase.h>)
+        # and does not compile from source under MinGW.
         set(SDLSHADERCROSS_DXC OFF CACHE BOOL "" FORCE)
     else()
         set(SDLSHADERCROSS_DXC ON CACHE BOOL "" FORCE)
@@ -691,7 +701,7 @@ add_compile_definitions(
     GLM_FORCE_RADIANS
     GLM_FORCE_DEPTH_ZERO_TO_ONE
     GLM_FORCE_LEFT_HANDED
-    $<$<CXX_COMPILER_ID:MSVC>:_USE_MATH_DEFINES>
+    $<$<BOOL:${WIN32}>:_USE_MATH_DEFINES>
     # The portable C library calls (fopen, getenv, sscanf) are intended.
     $<$<CXX_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>
 )

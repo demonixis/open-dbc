@@ -51,6 +51,30 @@
       }
     },
     {
+      "name": "windows-cross",
+      "displayName": "Windows x64 Release from macOS or Linux (llvm-mingw)",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/build/windows-cross",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/windows-llvm-mingw.cmake",
+      "condition": {
+        "type": "notEquals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "OPENDBC_WINDOWS_ARCH": "x86_64"
+      }
+    },
+    {
+      "name": "windows-cross-arm64",
+      "displayName": "Windows arm64 Release from macOS or Linux (llvm-mingw)",
+      "inherits": "windows-cross",
+      "binaryDir": "${sourceDir}/build/windows-cross-arm64",
+      "cacheVariables": {
+        "OPENDBC_WINDOWS_ARCH": "aarch64"
+      }
+    },
+    {
       "name": "sanitize",
       "displayName": "Desktop ASan and UBSan",
       "generator": "Ninja",
@@ -183,6 +207,16 @@
     {
       "name": "windows-release",
       "configurePreset": "windows-release",
+      "jobs": 2
+    },
+    {
+      "name": "windows-cross",
+      "configurePreset": "windows-cross",
+      "jobs": 2
+    },
+    {
+      "name": "windows-cross-arm64",
+      "configurePreset": "windows-cross-arm64",
       "jobs": 2
     },
     {
